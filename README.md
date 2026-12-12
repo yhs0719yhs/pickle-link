@@ -8,6 +8,17 @@ PickleLink는 내 컴퓨터에서만 열리는 작은 로컬 API를 만들고, C
 
 ---
 
+## v0.2.1 에서 달라진 것
+
+| 항목 | 내용 |
+| --- | --- |
+| **터널 안정화 (핫픽스)** | cloudflared 기본 프로토콜을 `auto` 로 되돌렸습니다. `--protocol quic` 을 먼저 시도하도록 둔 경우에도, trycloudflare URL 이 먼저 찍힌 뒤 UDP 7844 연결 실패로 죽는 경우(시작 30초 안) 자동으로 `auto` 로 다시 시도합니다. 종료 오류 메시지에는 마지막 cloudflared 로그 줄이 함께 담깁니다. |
+| **온보딩에서 터널까지** | 3단계(연결 전달)에 들어가면 cloudflared 가 준비된 경우 터널이 자동으로 켜지고, 실시간 상태와 `https://….trycloudflare.com` 주소가 그 자리에 표시됩니다. 주소가 담긴 프롬프트를 그대로 복사해 끝낼 수 있습니다. |
+| **사이드바 탭 대시보드** | 한 화면에 카드를 몰아넣지 않고 **연결 / 권한·폴더 / 활동 로그 / 설정** 네 탭으로 나눴습니다. |
+| **UI 정돈** | 이모지를 걷어내고 라인 아이콘과 텍스트 위주로 정리했습니다. |
+
+---
+
 ## v0.2.0 에서 새로워진 것
 
 | 항목 | 내용 |
@@ -46,9 +57,9 @@ PickleLink는 그 사이를 잇는 **다리**입니다.
 | --- | --- |
 | 로컬 브리지 API | `/health`, `/api/info`, `/api/files/list·read·read-raw·write·write-raw·search`, `/api/exec`, `/api/screen`, `/api/screen/windows` |
 | 상주 셸 워커 | 명령을 상주 세션에서 실행(기본). `persistentShell` 을 끄면 예전처럼 매번 새 프로세스 |
-| Cloudflare Quick Tunnel | cloudflared 자동 탐색, 없으면 앱에서 **원클릭 다운로드**, QUIC 우선 → 자동 폴백, 시작/중지 |
+| Cloudflare Quick Tunnel | cloudflared 자동 탐색, 없으면 앱에서 **원클릭 다운로드**, `auto` 기본(HTTP2/QUIC) · 실패 시 자동 폴백, 시작/중지 |
 | 화면 읽기 | `desktopCapturer` 로 모니터/창을 PNG 캡처. **기본 꺼짐**, 403 응답으로 차단 |
-| 4단계 온보딩 | 환영 → 설치·권한(폴더·명령 모드·화면 읽기) → 연결 프롬프트 복사 → 대시보드 |
+| 4단계 온보딩 | 환영 → 설치·권한(폴더·명령 모드·화면 읽기) → 연결 전달(터널 자동 시작·HTTPS 주소·프롬프트 복사) → 대시보드 |
 | 물방울 알림 | 작업 시작 시 모니터 상단 중앙에 투명·alwaysOnTop·click-through 알약이 내려왔다 올라감 |
 | 시스템 트레이 | 창을 닫아도 상주. 열기 / 연결 정보 복사 / 터널 시작·중지 / 화면 읽기 토글 / 긴급 차단 / 완전 종료 |
 | 시작 시 자동 실행 | `app.setLoginItemSettings` — 로그인하면 트레이에서 조용히 시작(`--hidden`) |
@@ -193,7 +204,7 @@ src/
     security/token.ts   토큰 생성·해시·상수시간 비교
     security/paths.ts   경로 화이트리스트·심볼릭 링크 방어
     security/sensitive.ts 민감 경로 정책
-    cloudflared.ts      바이너리 탐색·다운로드·Quick Tunnel (QUIC → 폴백)
+    cloudflared.ts      바이너리 탐색·다운로드·Quick Tunnel (auto 기본 · 자동 폴백)
     config.ts           설정 저장 (0600)
   preload/              contextBridge API (index, overlay)
   renderer/             React + Tailwind UI (온보딩 · 대시보드 · 오버레이)
@@ -205,8 +216,8 @@ tests/                  Vitest
 ### 릴리즈
 
 ```bash
-npm version 0.2.0 --no-git-tag-version   # package.json 버전
-git tag v0.2.0 && git push origin main v0.2.0
+npm version 0.2.1 --no-git-tag-version   # package.json 버전
+git tag v0.2.1 && git push origin main v0.2.1
 ```
 
 태그를 푸시하면 GitHub Actions가 `ubuntu-latest`에서 타입체크·테스트·빌드를 검증하고, `windows-latest`에서 NSIS 설치판과 포터블 `.exe`, `latest.yml`(자동 업데이트 메타데이터)을 만들어 Release에 업로드합니다. 이미 설치한 앱은 다음 실행 때 새 버전을 감지합니다.

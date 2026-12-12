@@ -4,7 +4,7 @@ import type { AppState, ApprovalRequest, RequestLogEntry, UpdateState } from '..
 function createMockState(): AppState {
   return {
     deviceName: 'DESKTOP-DEMO',
-    version: '0.2.0',
+    version: '0.2.1',
     platform: 'win32',
     server: {
       running: true,
@@ -66,7 +66,7 @@ function createMockState(): AppState {
     screenCapture: { enabled: false, available: true },
     onboardingCompleted: false,
     autoLaunch: false,
-    update: { status: 'idle', currentVersion: '0.2.0' },
+    update: { status: 'idle', currentVersion: '0.2.1' },
   };
 }
 
@@ -94,8 +94,8 @@ function createMockApi(): PickleLinkApi {
     setAutoLaunch: async (enabled) => ({ ...state, autoLaunch: enabled }),
     completeOnboarding: async () => ({ ...state, onboardingCompleted: true }),
     restartOnboarding: async () => ({ ...state, onboardingCompleted: false }),
-    checkUpdate: async (): Promise<UpdateState> => ({ status: 'not-available', currentVersion: '0.2.0', checkedAt: Date.now() }),
-    downloadUpdate: async (): Promise<UpdateState> => ({ status: 'downloaded', currentVersion: '0.2.0', version: '0.2.1' }),
+    checkUpdate: async (): Promise<UpdateState> => ({ status: 'not-available', currentVersion: '0.2.1', checkedAt: Date.now() }),
+    downloadUpdate: async (): Promise<UpdateState> => ({ status: 'downloaded', currentVersion: '0.2.1', version: '0.2.2' }),
     installUpdate: async () => true,
     quit: async () => true,
     onStateUpdate: noop,

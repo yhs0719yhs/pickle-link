@@ -92,7 +92,16 @@ export function CopyButton({
   return (
     <button type="button" className={className} onClick={() => void copy()}>
       {children}
-      {done ? '복사됨 ✓' : label}
+      {done ? (
+        <span className="inline-flex items-center gap-1">
+          <svg viewBox="0 0 24 24" className="h-3.5 w-3.5" fill="none" stroke="currentColor" strokeWidth="2.4" aria-hidden>
+            <path d="M4 12.5l5 5L20 6.5" strokeLinecap="round" strokeLinejoin="round" />
+          </svg>
+          복사됨
+        </span>
+      ) : (
+        label
+      )}
     </button>
   );
 }
@@ -286,7 +295,13 @@ export function StepDots({ current, labels }: { current: number; labels: string[
                     : 'bg-white/[0.05] text-slate-500'
               }`}
             >
-              {done ? '✓' : index + 1}
+              {done ? (
+                <svg viewBox="0 0 24 24" className="h-3.5 w-3.5" fill="none" stroke="currentColor" strokeWidth="2.6" aria-hidden>
+                  <path d="M4 12.5l5 5L20 6.5" strokeLinecap="round" strokeLinejoin="round" />
+                </svg>
+              ) : (
+                index + 1
+              )}
             </span>
             <span className={`text-[11px] font-semibold ${active ? 'text-white' : done ? 'text-slate-300' : 'text-slate-500'}`}>
               {label}

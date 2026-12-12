@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { AppState, ScreenPreview } from '../../shared/types';
 import { api, connectionPrompt, EXEC_OPTIONS } from './api';
 import { Badge, CopyButton, ExecPicker, Logo, PulseRing, StepDots, Toggle } from './ui';
@@ -17,9 +17,12 @@ export function Onboarding({
   const [step, setStep] = useState(0);
   const [busy, setBusy] = useState<string | null>(null);
   const [preview, setPreview] = useState<ScreenPreview | null>(null);
+  const tunnelAutoTried = useRef(false);
 
   const prompt = useMemo(() => connectionPrompt(state), [state]);
   const cloudflaredReady = state.tunnel.cloudflared.found;
+  const tunnelStatus = state.tunnel.status;
+  const tunnelRunning = tunnelStatus === 'running' && Boolean(state.tunnel.url);
 
   const run = useCallback(
     async (key: string, fn: () => Promise<unknown>, success?: string) => {
@@ -50,6 +53,50 @@ export function Onboarding({
       setBusy(null);
     }
   };
+
+  // 3단계(연결 전달)에 들어오면 cloudflared 가 준비된 경우 터널을 자동으로 켭니다.
+  useEffect(() => {
+    if (step !== 2 || !cloudflaredReady) return;
+    if (state.tunnel.status !== 'stopped') return;
+    if (tunnelAutoTried.current) return;
+    tunnelAutoTried.current = true;
+    void run('tunnel', () => api.startTunnel());
+  }, [step, cloudflaredReady, state.tunnel.status, run]);
+
+  const tunnelPanel = !cloudflaredReady
+    ? {
+        tone: 'border-white/10 bg-ink-900/40',
+        dot: 'bg-slate-500',
+        title: 'cloudflared가 필요해요',
+        detail: '이전 단계에서 "원클릭 설치"를 먼저 누르면 터널을 켤 수 있어요.',
+      }
+    : tunnelRunning
+      ? {
+          tone: 'border-mint-400/30 bg-mint-400/[0.06]',
+          dot: 'bg-mint-400',
+          title: 'HTTPS 주소 준비됨',
+          detail: `피클은 이 주소로 접속합니다${state.tunnel.protocol ? ` · 프로토콜 ${state.tunnel.protocol}` : ''}.`,
+        }
+      : tunnelStatus === 'starting'
+        ? {
+            tone: 'border-amber-400/30 bg-amber-400/[0.06]',
+            dot: 'bg-amber-300 animate-pulse',
+            title: '터널 연결 중…',
+            detail: 'cloudflared가 HTTPS 주소를 만드는 중이에요. 보통 3~10초 걸립니다.',
+          }
+        : tunnelStatus === 'error'
+          ? {
+              tone: 'border-rose-500/30 bg-rose-500/[0.07]',
+              dot: 'bg-rose-400',
+              title: '터널이 연결되지 않았어요',
+              detail: state.tunnel.error ?? '아래 버튼으로 다시 시도해 주세요.',
+            }
+          : {
+              tone: 'border-amber-400/30 bg-amber-400/[0.06]',
+              dot: 'bg-amber-300',
+              title: '터널 시작 필요',
+              detail: '지금 프롬프트에는 PC 안 주소(127.0.0.1)만 담깁니다. 터널을 켜야 피클이 밖에서 접속할 수 있어요.',
+            };
 
   return (
     <div className="mx-auto flex min-h-full w-full max-w-[900px] flex-col gap-6 px-6 py-8">
@@ -84,15 +131,40 @@ export function Onboarding({
             </div>
             <ul className="grid w-full max-w-lg gap-2 text-left">
               {[
-                ['🔒', '토큰 하나로만 열리는 로컬 API', '주소를 알아도 토큰이 없으면 아무것도 못 합니다.'],
-                ['⚡', '상주 셸 세션으로 빠른 명령 실행', '매 요청마다 프로세스를 새로 띄우지 않습니다.'],
-                ['🫧', '작업 알림은 물방울로 살짝', '화면 위로 내려왔다가 조용히 사라집니다.'],
-              ].map(([icon, title, desc]) => (
-                <li key={title} className="flex items-start gap-3 rounded-xl border border-white/[0.06] bg-ink-900/60 px-3.5 py-2.5">
-                  <span className="text-base leading-6">{icon}</span>
+                {
+                  icon: (
+                    <svg viewBox="0 0 24 24" className="h-[18px] w-[18px]" fill="none" stroke="currentColor" strokeWidth="1.7">
+                      <rect x="4.5" y="10" width="15" height="10" rx="2.2" />
+                      <path d="M8.2 10V7.6a3.8 3.8 0 0 1 7.6 0V10" strokeLinecap="round" />
+                    </svg>
+                  ),
+                  title: '토큰 하나로만 열리는 로컬 API',
+                  desc: '주소를 알아도 토큰이 없으면 아무것도 못 합니다.',
+                },
+                {
+                  icon: (
+                    <svg viewBox="0 0 24 24" className="h-[18px] w-[18px]" fill="none" stroke="currentColor" strokeWidth="1.7">
+                      <path d="M13 3.5L5 13.2h5.2L10 20.5l8-9.7h-5.2z" strokeLinejoin="round" />
+                    </svg>
+                  ),
+                  title: '상주 셸 세션으로 빠른 명령 실행',
+                  desc: '매 요청마다 프로세스를 새로 띄우지 않습니다.',
+                },
+                {
+                  icon: (
+                    <svg viewBox="0 0 24 24" className="h-[18px] w-[18px]" fill="none" stroke="currentColor" strokeWidth="1.7">
+                      <path d="M12 4.5c2.8 3.4 5.2 6.2 5.2 9a5.2 5.2 0 0 1-10.4 0c0-2.8 2.4-5.6 5.2-9z" strokeLinejoin="round" />
+                    </svg>
+                  ),
+                  title: '작업 알림은 물방울로 살짝',
+                  desc: '화면 위로 내려왔다가 조용히 사라집니다.',
+                },
+              ].map((item) => (
+                <li key={item.title} className="flex items-start gap-3 rounded-xl border border-white/[0.06] bg-ink-900/60 px-3.5 py-2.5">
+                  <span className="mt-0.5 text-mint-300">{item.icon}</span>
                   <span>
-                    <span className="block text-[12.5px] font-bold text-slate-200">{title}</span>
-                    <span className="block text-[11px] text-slate-500">{desc}</span>
+                    <span className="block text-[12.5px] font-bold text-slate-200">{item.title}</span>
+                    <span className="block text-[11px] text-slate-500">{item.desc}</span>
                   </span>
                 </li>
               ))}
@@ -258,8 +330,47 @@ export function Onboarding({
             <div>
               <h2 className="text-[19px] font-extrabold tracking-tight text-white">연결 전달</h2>
               <p className="mt-1 text-xs leading-relaxed text-slate-400">
-                아래 프롬프트를 복사해 피클 채팅에 붙여넣으면, 피클이 이 PC에 바로 연결됩니다.
+                터널을 켜면 외부에서 접속할 수 있는 HTTPS 주소가 만들어집니다. 그 주소가 담긴 프롬프트를 복사해 피클 채팅에 붙여넣으면
+                바로 연결돼요.
               </p>
+            </div>
+
+            <div className={`rounded-xl border p-4 ${tunnelPanel.tone}`}>
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div className="flex min-w-0 items-start gap-2.5">
+                  <span className={`mt-1.5 h-2 w-2 shrink-0 rounded-full ${tunnelPanel.dot}`} />
+                  <div className="min-w-0">
+                    <p className="text-[13px] font-bold text-white">{tunnelPanel.title}</p>
+                    <p className="mt-0.5 text-[11px] leading-relaxed text-slate-400">{tunnelPanel.detail}</p>
+                    {tunnelRunning && (
+                      <code className="mono mt-1.5 block truncate rounded bg-black/30 px-2 py-1 text-[11px] text-mint-300">
+                        {state.tunnel.url}
+                      </code>
+                    )}
+                  </div>
+                </div>
+                <div className="flex shrink-0 items-center gap-2">
+                  {tunnelRunning ? (
+                    <button
+                      type="button"
+                      className="btn-ghost !py-1.5 !text-[11px]"
+                      disabled={busy === 'tunnel'}
+                      onClick={() => void run('tunnel', () => api.stopTunnel(), '터널을 멈췄습니다.')}
+                    >
+                      끄기
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn-primary !py-1.5 !text-[11.5px]"
+                      disabled={!cloudflaredReady || busy === 'tunnel' || tunnelStatus === 'starting'}
+                      onClick={() => void run('tunnel', () => api.startTunnel())}
+                    >
+                      {tunnelStatus === 'starting' ? '연결 중…' : tunnelStatus === 'error' ? '다시 시도' : '터널 시작'}
+                    </button>
+                  )}
+                </div>
+              </div>
             </div>
 
             <div className="rounded-xl border border-mint-400/25 bg-mint-400/[0.05] p-4">
@@ -270,7 +381,13 @@ export function Onboarding({
                     text={prompt}
                     label="프롬프트 복사"
                     className="btn-primary !py-1.5 !text-[11.5px]"
-                    onDone={() => onToast('복사됨 — 피클 채팅에 붙여넣으면 바로 연결됩니다.')}
+                    onDone={() =>
+                      onToast(
+                        tunnelRunning
+                          ? '복사됨 — 피클 채팅에 붙여넣으면 바로 연결됩니다.'
+                          : '복사됨 — 다만 지금은 PC 안 주소만 담겼습니다. 터널을 켠 뒤 다시 복사해 주세요.',
+                      )
+                    }
                   />
                 </div>
               </div>
@@ -278,24 +395,16 @@ export function Onboarding({
                 {prompt}
               </pre>
               <div className="mt-2 flex flex-wrap items-center gap-2 text-[10.5px] text-slate-500">
-                <Badge tone={state.tunnel.status === 'running' ? 'mint' : 'neutral'} dot>
-                  {state.tunnel.status === 'running' ? 'HTTPS 주소 준비됨' : '지금은 PC 안에서만 접근'}
-                </Badge>
                 <Badge tone={state.execMode === 'auto' ? 'rose' : state.execMode === 'approve' ? 'amber' : 'mint'}>
                   명령 실행 {EXEC_OPTIONS.find((o) => o.mode === state.execMode)?.title}
                 </Badge>
                 <Badge tone={state.screenCapture.enabled ? 'sky' : 'neutral'}>
                   화면 읽기 {state.screenCapture.enabled ? '켜짐' : '꺼짐'}
                 </Badge>
-                {state.tunnel.status !== 'running' && (
-                  <button
-                    type="button"
-                    className="ml-auto text-[11px] font-semibold text-mint-300 hover:text-mint-200"
-                    disabled={busy === 'tunnel' || !cloudflaredReady}
-                    onClick={() => void run('tunnel', () => api.startTunnel())}
-                  >
-                    지금 터널 시작해 주소 만들기 →
-                  </button>
+                {!tunnelRunning && (
+                  <span className="text-[10.5px] text-amber-200/80">
+                    터널을 켜면 주소가 HTTPS 로 바뀝니다 — 그때 다시 복사하세요.
+                  </span>
                 )}
               </div>
             </div>

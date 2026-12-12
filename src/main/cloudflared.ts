@@ -139,17 +139,22 @@ export function parseTunnelUrl(line: string): string | null {
 
 export interface QuickTunnelHandlers {
   onUrl?: (url: string) => void;
+  /** 한 번 발급됐던 URL 이 무효가 됐을 때 (예: 폴백 재시도로 새 URL 을 받는 경우) */
+  onUrlLost?: (reason: string) => void;
   onLine?: (line: string) => void;
+  /** 마지막 cloudflared 로그 줄이 error 에 함께 담겨 옵니다. */
   onExit?: (code: number | null, error?: string) => void;
   /** 지금 시도 중인 터널 프로토콜 (quic / auto) */
   onProtocol?: (protocol: string) => void;
 }
 
 export interface QuickTunnelOptions {
-  /** quic 를 먼저 시도하고 실패하면 기본(auto)으로 되돌아갈지 (기본 true) */
+  /** quic 를 먼저 시도하고 실패하면 기본(auto)으로 되돌아갈지 (기본 false = auto 만 사용) */
   preferQuic?: boolean;
   /** URL 이 이 시간 안에 나오지 않으면 quic 시도를 포기 (기본 12초) */
   urlTimeoutMs?: number;
+  /** 터널이 뜬 뒤 이 시간 안에 비정상 종료하면 auto 로 폴백 (기본 30초) */
+  fallbackWindowMs?: number;
 }
 
 export function tunnelArgs(localUrl: string, protocol?: string): string[] {
@@ -158,12 +163,16 @@ export function tunnelArgs(localUrl: string, protocol?: string): string[] {
   return args;
 }
 
+const LOG_TAIL = 5;
+const DETAIL_LIMIT = 320;
+
 /**
  * Cloudflare Quick Tunnel.
  *
- * v0.2.0 부터는 UDP 기반 QUIC(`--protocol quic`)을 먼저 시도합니다. 회선이나 방화벽이
- * UDP 7844 를 막으면 URL 이 나오지 않거나 프로세스가 바로 죽는데, 그때는 조용히
- * 기본값(auto = http2)으로 한 번 더 시도하고, 그래도 안 되면 지금까지처럼 오류를 알립니다.
+ * v0.2.1 부터는 기본값이 `--protocol auto`(http2 우선, 가능하면 quic) 입니다. UDP 기반
+ * QUIC 을 먼저 시도하도록 옵션을 준 경우에도, cloudflared 가 trycloudflare URL 을 HTTP 로
+ * 먼저 찍은 뒤 UDP 7844 엣지 연결에 실패해 죽는 일이 있어(가정용 회선·방화벽), URL 이 이미
+ * 나왔더라도 시작 30초 안의 비정상 종료는 auto 로 조용히 다시 시도합니다.
  */
 export class QuickTunnel {
   private child: ChildProcessWithoutNullStreams | null = null;
@@ -176,7 +185,9 @@ export class QuickTunnel {
   private attempt: 'quic' | 'auto' = 'auto';
   private urlTimer: NodeJS.Timeout | null = null;
   private retried = false;
-  private preferred = true;
+  private preferred = false;
+  private launchedAt = 0;
+  private logTail: string[] = [];
 
   get url(): string {
     return this.publicUrl;
@@ -196,11 +207,12 @@ export class QuickTunnel {
     this.localUrl = localUrl;
     this.handlers = handlers;
     this.options = options;
-    this.preferred = options.preferQuic !== false;
+    this.preferred = options.preferQuic === true;
     this.attempt = this.preferred ? 'quic' : 'auto';
     this.retried = false;
     this.publicUrl = '';
     this.buffer = '';
+    this.logTail = [];
     this.launch();
   }
 
@@ -211,14 +223,17 @@ export class QuickTunnel {
     }) as ChildProcessWithoutNullStreams;
     this.child = child;
     this.buffer = '';
+    this.logTail = [];
+    this.launchedAt = Date.now();
     this.handlers.onProtocol?.(this.attempt);
 
-    const handle = (chunk: Buffer) => {
+    const handle = (chunk: Buffer, stream: 'out' | 'err') => {
       this.buffer += chunk.toString('utf8');
       const lines = this.buffer.split(/\r?\n/);
       this.buffer = lines.pop() ?? '';
       for (const line of lines) {
         if (!line.trim()) continue;
+        this.remember(line, stream);
         this.handlers.onLine?.(line);
         if (!this.publicUrl) {
           const url = parseTunnelUrl(line);
@@ -231,21 +246,26 @@ export class QuickTunnel {
       }
     };
 
-    child.stdout.on('data', handle);
-    child.stderr.on('data', handle);
+    child.stdout.on('data', (chunk: Buffer) => handle(chunk, 'out'));
+    child.stderr.on('data', (chunk: Buffer) => handle(chunk, 'err'));
     child.on('error', (error) => {
-      if (this.child === child) this.child = null;
+      const current = this.child === child;
+      if (current) this.child = null;
       this.clearUrlTimer();
-      this.handlers.onExit?.(null, error.message);
+      if (!current) return;
+      this.handlers.onExit?.(null, this.describeExit(null, error.message));
     });
     child.on('close', (code) => {
-      if (this.child === child) this.child = null;
+      // fallback() 이 이미 다음 시도를 띄웠거나 stop() 으로 정리된 경우엔 보고하지 않는다.
+      const current = this.child === child;
+      if (current) this.child = null;
       this.clearUrlTimer();
-      if (this.shouldFallback()) {
+      if (!current) return;
+      if (this.shouldFallback(code)) {
         this.fallback(code);
         return;
       }
-      this.handlers.onExit?.(code);
+      this.handlers.onExit?.(code, code === 0 ? undefined : this.describeExit(code));
     });
 
     if (this.attempt === 'quic') {
@@ -257,11 +277,39 @@ export class QuickTunnel {
     }
   }
 
-  /** quic 시도가 실패했고 아직 auto 로 되돌아가지 않았다면 재시도해야 한다. */
-  private shouldFallback(): boolean {
+  /** 마지막 cloudflared 로그 줄을 보관합니다 (오류 메시지에 함께 남겨 디버깅에 씁니다). */
+  private remember(line: string, stream: 'out' | 'err'): void {
+    // cloudflared 는 대부분 stderr 로 로그를 냅니다. stdout 은 URL/배너 수준이라 뒤에 둡니다.
+    const text = line.trim();
+    if (!text) return;
+    this.logTail.push(stream === 'err' ? text : `[stdout] ${text}`);
+    if (this.logTail.length > LOG_TAIL) this.logTail.shift();
+  }
+
+  private lastErrorLine(): string {
+    for (let i = this.logTail.length - 1; i >= 0; i -= 1) {
+      const line = this.logTail[i];
+      if (line && /\bERR\b|error|failed|fatal|unable to/i.test(line)) return line;
+    }
+    return this.logTail[this.logTail.length - 1] ?? '';
+  }
+
+  private describeExit(code: number | null, reason?: string): string {
+    const base = `cloudflared가 종료되었습니다 (code ${code ?? 'unknown'})`;
+    const detail = (reason ?? this.lastErrorLine()).slice(0, DETAIL_LIMIT).trim();
+    return detail ? `${base}: ${detail}` : `${base}.`;
+  }
+
+  /**
+   * quic 시도가 실패했고 아직 auto 로 되돌아가지 않았다면 재시도해야 한다.
+   * URL 이 이미 찍힌 뒤(핸드셰이크 단계) 죽는 경우도 시작 30초 안이면 폴백합니다.
+   */
+  private shouldFallback(code: number | null): boolean {
     if (!this.preferred || this.retried) return false;
     if (this.attempt !== 'quic') return false;
-    return this.publicUrl.length === 0;
+    if (code === 0) return false;
+    if (this.publicUrl.length === 0) return true;
+    return Date.now() - this.launchedAt <= (this.options.fallbackWindowMs ?? 30_000);
   }
 
   private fallback(code: number | null): void {
@@ -281,7 +329,13 @@ export class QuickTunnel {
         /* ignore */
       }
     }
-    this.handlers.onLine?.(`QUIC 터널이 연결되지 않아 기본 프로토콜로 다시 시도합니다 (code ${code ?? 'timeout'}).`);
+    const reason = this.lastErrorLine();
+    this.handlers.onLine?.(
+      `QUIC 터널이 연결되지 않아 기본 프로토콜로 다시 시도합니다 (${reason || `code ${code ?? 'timeout'}`}).`,
+    );
+    if (this.publicUrl) {
+      this.handlers.onUrlLost?.(`QUIC 터널이 ${code === null ? '응답 없이' : `code ${code} 로`} 끊겨 새 주소로 다시 연결합니다.`);
+    }
     this.publicUrl = '';
     this.launch();
   }

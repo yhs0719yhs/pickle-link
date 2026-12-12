@@ -186,8 +186,15 @@ async function startTunnel(): Promise<{ ok: boolean; message: string }> {
       },
       onLine: (line) => console.log('[cloudflared]', line),
       onProtocol: (protocol) => setTunnelState({ protocol }),
+      onUrlLost: (reason) => {
+        // QUIC 폴백 등으로 기존 주소가 무효가 되면 로컬 주소로 되돌리고 다시 연결 중임을 알린다.
+        bridge.setPublicUrl('');
+        setTunnelState({ status: 'starting', url: '', error: undefined, protocol: tunnel.protocol });
+        console.log('[cloudflared]', reason);
+      },
       onExit: (code, error) => {
         if (tunnelState.status === 'running' || tunnelState.status === 'starting') {
+          bridge.setPublicUrl('');
           setTunnelState({
             status: code === 0 ? 'stopped' : 'error',
             url: '',
@@ -196,7 +203,8 @@ async function startTunnel(): Promise<{ ok: boolean; message: string }> {
         }
       },
     },
-    { preferQuic: true },
+    // v0.2.1: 기본은 auto(http2) — 가정용 회선에서 UDP 7844 가 막혀도 안정적으로 뜸니다.
+    { preferQuic: false },
   );
   return { ok: true, message: '터널을 시작하는 중입니다.' };
 }
