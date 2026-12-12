@@ -141,12 +141,42 @@ export interface QuickTunnelHandlers {
   onUrl?: (url: string) => void;
   onLine?: (line: string) => void;
   onExit?: (code: number | null, error?: string) => void;
+  /** 지금 시도 중인 터널 프로토콜 (quic / auto) */
+  onProtocol?: (protocol: string) => void;
 }
 
+export interface QuickTunnelOptions {
+  /** quic 를 먼저 시도하고 실패하면 기본(auto)으로 되돌아갈지 (기본 true) */
+  preferQuic?: boolean;
+  /** URL 이 이 시간 안에 나오지 않으면 quic 시도를 포기 (기본 12초) */
+  urlTimeoutMs?: number;
+}
+
+export function tunnelArgs(localUrl: string, protocol?: string): string[] {
+  const args = ['tunnel', '--url', localUrl, '--no-autoupdate', '--loglevel', 'info'];
+  if (protocol) args.push('--protocol', protocol);
+  return args;
+}
+
+/**
+ * Cloudflare Quick Tunnel.
+ *
+ * v0.2.0 부터는 UDP 기반 QUIC(`--protocol quic`)을 먼저 시도합니다. 회선이나 방화벽이
+ * UDP 7844 를 막으면 URL 이 나오지 않거나 프로세스가 바로 죽는데, 그때는 조용히
+ * 기본값(auto = http2)으로 한 번 더 시도하고, 그래도 안 되면 지금까지처럼 오류를 알립니다.
+ */
 export class QuickTunnel {
   private child: ChildProcessWithoutNullStreams | null = null;
   private publicUrl = '';
   private buffer = '';
+  private binaryPath = '';
+  private localUrl = '';
+  private handlers: QuickTunnelHandlers = {};
+  private options: QuickTunnelOptions = {};
+  private attempt: 'quic' | 'auto' = 'auto';
+  private urlTimer: NodeJS.Timeout | null = null;
+  private retried = false;
+  private preferred = true;
 
   get url(): string {
     return this.publicUrl;
@@ -156,15 +186,32 @@ export class QuickTunnel {
     return this.child !== null;
   }
 
-  start(binaryPath: string, localUrl: string, handlers: QuickTunnelHandlers = {}): void {
+  get protocol(): string {
+    return this.attempt;
+  }
+
+  start(binaryPath: string, localUrl: string, handlers: QuickTunnelHandlers = {}, options: QuickTunnelOptions = {}): void {
     if (this.child) return;
+    this.binaryPath = binaryPath;
+    this.localUrl = localUrl;
+    this.handlers = handlers;
+    this.options = options;
+    this.preferred = options.preferQuic !== false;
+    this.attempt = this.preferred ? 'quic' : 'auto';
+    this.retried = false;
     this.publicUrl = '';
     this.buffer = '';
-    const child = spawn(binaryPath, ['tunnel', '--url', localUrl, '--no-autoupdate', '--loglevel', 'info'], {
+    this.launch();
+  }
+
+  private launch(): void {
+    const child = spawn(this.binaryPath, tunnelArgs(this.localUrl, this.attempt === 'quic' ? 'quic' : undefined), {
       windowsHide: true,
       env: { ...process.env, NO_COLOR: '1' },
     }) as ChildProcessWithoutNullStreams;
     this.child = child;
+    this.buffer = '';
+    this.handlers.onProtocol?.(this.attempt);
 
     const handle = (chunk: Buffer) => {
       this.buffer += chunk.toString('utf8');
@@ -172,12 +219,13 @@ export class QuickTunnel {
       this.buffer = lines.pop() ?? '';
       for (const line of lines) {
         if (!line.trim()) continue;
-        handlers.onLine?.(line);
+        this.handlers.onLine?.(line);
         if (!this.publicUrl) {
           const url = parseTunnelUrl(line);
           if (url) {
             this.publicUrl = url;
-            handlers.onUrl?.(url);
+            this.clearUrlTimer();
+            this.handlers.onUrl?.(url);
           }
         }
       }
@@ -186,16 +234,67 @@ export class QuickTunnel {
     child.stdout.on('data', handle);
     child.stderr.on('data', handle);
     child.on('error', (error) => {
-      this.child = null;
-      handlers.onExit?.(null, error.message);
+      if (this.child === child) this.child = null;
+      this.clearUrlTimer();
+      this.handlers.onExit?.(null, error.message);
     });
     child.on('close', (code) => {
-      this.child = null;
-      handlers.onExit?.(code);
+      if (this.child === child) this.child = null;
+      this.clearUrlTimer();
+      if (this.shouldFallback()) {
+        this.fallback(code);
+        return;
+      }
+      this.handlers.onExit?.(code);
     });
+
+    if (this.attempt === 'quic') {
+      const timer = setTimeout(() => {
+        if (!this.publicUrl && this.child === child) this.fallback(null);
+      }, this.options.urlTimeoutMs ?? 12_000);
+      timer.unref?.();
+      this.urlTimer = timer;
+    }
+  }
+
+  /** quic 시도가 실패했고 아직 auto 로 되돌아가지 않았다면 재시도해야 한다. */
+  private shouldFallback(): boolean {
+    if (!this.preferred || this.retried) return false;
+    if (this.attempt !== 'quic') return false;
+    return this.publicUrl.length === 0;
+  }
+
+  private fallback(code: number | null): void {
+    this.retried = true;
+    this.attempt = 'auto';
+    this.clearUrlTimer();
+    const child = this.child;
+    this.child = null;
+    if (child) {
+      try {
+        if (process.platform === 'win32' && child.pid) {
+          spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true });
+        } else {
+          child.kill('SIGKILL');
+        }
+      } catch {
+        /* ignore */
+      }
+    }
+    this.handlers.onLine?.(`QUIC 터널이 연결되지 않아 기본 프로토콜로 다시 시도합니다 (code ${code ?? 'timeout'}).`);
+    this.publicUrl = '';
+    this.launch();
+  }
+
+  private clearUrlTimer(): void {
+    if (this.urlTimer) {
+      clearTimeout(this.urlTimer);
+      this.urlTimer = null;
+    }
   }
 
   async stop(): Promise<void> {
+    this.clearUrlTimer();
     const child = this.child;
     if (!child) return;
     this.child = null;

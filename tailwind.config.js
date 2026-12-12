@@ -1,6 +1,6 @@
 /** @type {import('tailwindcss').Config} */
 export default {
-  content: ['./src/renderer/index.html', './src/renderer/**/*.{ts,tsx}'],
+  content: ['./src/renderer/index.html', './src/renderer/overlay.html', './src/renderer/**/*.{ts,tsx}'],
   theme: {
     extend: {
       colors: {
@@ -42,9 +42,16 @@ export default {
           '0%, 100%': { opacity: '1' },
           '50%': { opacity: '0.45' },
         },
+        pingSlow: {
+          '0%': { transform: 'scale(0.86)', opacity: '0.55' },
+          '70%': { transform: 'scale(1.22)', opacity: '0' },
+          '100%': { transform: 'scale(1.22)', opacity: '0' },
+        },
       },
       animation: {
         pulseSoft: 'pulseSoft 1.8s ease-in-out infinite',
+        'ping-slow': 'pingSlow 3.2s cubic-bezier(0, 0, 0.2, 1) infinite',
+        'ping-slower': 'pingSlow 3.2s cubic-bezier(0, 0, 0.2, 1) infinite',
       },
     },
   },

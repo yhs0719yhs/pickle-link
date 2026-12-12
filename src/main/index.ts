@@ -8,13 +8,19 @@ import { readConfig, writeConfig, type StoredConfig } from './config.js';
 import { assertRootAllowed, PathGuardError } from './security/paths.js';
 import { hashToken } from './security/token.js';
 import { TRAY_ICON_DATA_URL } from './tray-icon.js';
+import { createScreenHooks, previewScreen } from './capture.js';
+import { DropletOverlay } from './overlay.js';
+import { UpdateController } from './updater.js';
 import {
   IPC,
   type AppState,
   type ApprovalRequest,
   type ExecMode,
+  type OverlayPayload,
   type RequestLogEntry,
+  type ScreenPreview,
   type TunnelState,
+  type UpdateState,
 } from '../shared/types.js';
 
 const APP_VERSION = app.getVersion();
@@ -23,6 +29,8 @@ const LOG_LIMIT = 200;
 
 let mainWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
+let overlay: DropletOverlay | null = null;
+let updater: UpdateController | null = null;
 let quitting = false;
 let dataDir = '';
 let config: StoredConfig;
@@ -37,7 +45,9 @@ let tunnelState: TunnelState = {
   cloudflared: { found: false },
   downloading: false,
 };
+let updateState: UpdateState = { status: 'idle', currentVersion: APP_VERSION };
 let bridge: BridgeServer;
+const screenHooks = createScreenHooks();
 
 function broadcast(channel: string, payload: unknown): void {
   if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(channel, payload);
@@ -87,6 +97,9 @@ function buildState(): AppState {
       localUrl: bridge?.localUrl ?? '',
       token: bridge?.currentToken ?? '',
       tokenCreatedAt: bridge?.tokenAge ?? Date.now(),
+      startedAt: bridge?.startedAtMs ?? 0,
+      uptimeSeconds: bridge?.uptimeSeconds ?? 0,
+      persistentShell: bridge?.persistentShell ?? false,
     },
     tunnel: tunnelState,
     roots: bridge?.rootList ?? [],
@@ -94,6 +107,15 @@ function buildState(): AppState {
     logs: [...logs],
     pendingApprovals: [...pendingApprovals],
     dataDir,
+    stats: bridge?.stats ?? { total: 0, denied: 0, lastMs: 0, avgMs: 0 },
+    screenCapture: {
+      enabled: config.screenCaptureEnabled === true,
+      available: bridge?.screenAvailable ?? true,
+      note: process.platform === 'darwin' ? 'macOS는 시스템 설정에서 화면 기록 권한이 필요합니다.' : undefined,
+    },
+    onboardingCompleted: config.onboardingCompleted === true,
+    autoLaunch: autoLaunchEnabled(),
+    update: updateState,
   };
 }
 
@@ -113,6 +135,37 @@ function setTunnelState(patch: Partial<TunnelState>): void {
   pushState();
 }
 
+function autoLaunchEnabled(): boolean {
+  try {
+    return app.getLoginItemSettings().openAtLogin === true;
+  } catch {
+    return config?.autoLaunched === true;
+  }
+}
+
+function applyAutoLaunch(enabled: boolean): void {
+  config.autoLaunched = enabled;
+  saveConfig();
+  try {
+    app.setLoginItemSettings({
+      openAtLogin: enabled,
+      openAsHidden: true,
+      args: ['--hidden'],
+    });
+  } catch (error) {
+    console.error('auto launch failed', error);
+  }
+}
+
+/** 피클이 백그라운드 작업을 시작하면 모니터 위로 물방울 알림을 내려보냅니다. */
+function droplet(payload: Omit<OverlayPayload, 'token'>): void {
+  try {
+    overlay?.show(payload);
+  } catch (error) {
+    console.error('overlay failed', error);
+  }
+}
+
 async function startTunnel(): Promise<{ ok: boolean; message: string }> {
   if (!bridge?.isRunning) return { ok: false, message: '로컬 서버가 아직 시작되지 않았습니다.' };
   if (tunnel.running) return { ok: true, message: '이미 실행 중입니다.' };
@@ -123,30 +176,36 @@ async function startTunnel(): Promise<{ ok: boolean; message: string }> {
     return { ok: false, message: 'cloudflared가 필요합니다.' };
   }
   setTunnelState({ status: 'starting', error: undefined, cloudflared: { found: true, path: binary.path, source: binary.source } });
-  tunnel.start(binary.path, bridge.localUrl, {
-    onUrl: (url) => {
-      bridge.setPublicUrl(url);
-      setTunnelState({ status: 'running', url, error: undefined });
+  tunnel.start(
+    binary.path,
+    bridge.localUrl,
+    {
+      onUrl: (url) => {
+        bridge.setPublicUrl(url);
+        setTunnelState({ status: 'running', url, error: undefined, protocol: tunnel.protocol });
+      },
+      onLine: (line) => console.log('[cloudflared]', line),
+      onProtocol: (protocol) => setTunnelState({ protocol }),
+      onExit: (code, error) => {
+        if (tunnelState.status === 'running' || tunnelState.status === 'starting') {
+          setTunnelState({
+            status: code === 0 ? 'stopped' : 'error',
+            url: '',
+            error: error ?? (code === 0 ? undefined : `cloudflared가 종료되었습니다 (code ${code}).`),
+          });
+        }
+      },
     },
-    onLine: (line) => console.log('[cloudflared]', line),
-    onExit: (code, error) => {
-      if (tunnelState.status === 'running' || tunnelState.status === 'starting') {
-        setTunnelState({
-          status: code === 0 ? 'stopped' : 'error',
-          url: '',
-          error: error ?? (code === 0 ? undefined : `cloudflared가 종료되었습니다 (code ${code}).`),
-        });
-      }
-    },
-  });
+    { preferQuic: true },
+  );
   return { ok: true, message: '터널을 시작하는 중입니다.' };
 }
 
 async function stopTunnel(): Promise<void> {
   await tunnel.stop();
   bridge.setPublicUrl('');
-  if (tunnelState.status !== 'error') setTunnelState({ status: 'stopped', url: '', error: undefined });
-  else setTunnelState({ status: 'stopped', url: '' });
+  if (tunnelState.status !== 'error') setTunnelState({ status: 'stopped', url: '', error: undefined, protocol: undefined });
+  else setTunnelState({ status: 'stopped', url: '', protocol: undefined });
 }
 
 async function installCloudflared(): Promise<{ ok: boolean; message: string }> {
@@ -233,6 +292,14 @@ function removeRoot(id: string): AppState {
   return buildState();
 }
 
+function setScreenCapture(enabled: boolean): AppState {
+  config.screenCaptureEnabled = enabled;
+  bridge.setScreenCaptureEnabled(enabled);
+  saveConfig();
+  pushState();
+  return buildState();
+}
+
 function registerIpc(): void {
   ipcMain.handle(IPC.stateGet, () => buildState());
 
@@ -271,6 +338,47 @@ function registerIpc(): void {
   ipcMain.handle(IPC.killSwitch, async () => {
     await killSwitch();
     return buildState();
+  });
+
+  ipcMain.handle(IPC.screenToggle, (_e, enabled: boolean) => setScreenCapture(enabled === true));
+
+  ipcMain.handle(IPC.screenPreview, async (): Promise<ScreenPreview> => previewScreen(screenHooks, 640));
+
+  ipcMain.handle(IPC.autoLaunchToggle, (_e, enabled: boolean) => {
+    applyAutoLaunch(enabled === true);
+    pushState();
+    return buildState();
+  });
+
+  ipcMain.handle(IPC.onboardingComplete, (_e, completed: boolean) => {
+    config.onboardingCompleted = completed !== false;
+    saveConfig();
+    pushState();
+    return buildState();
+  });
+
+  ipcMain.handle(IPC.onboardingRestart, () => {
+    config.onboardingCompleted = false;
+    saveConfig();
+    pushState();
+    return buildState();
+  });
+
+  ipcMain.handle(IPC.updateCheck, async () => {
+    const state = await updater?.check();
+    return state ?? updateState;
+  });
+  ipcMain.handle(IPC.updateDownload, async () => {
+    const state = await updater?.download();
+    return state ?? updateState;
+  });
+  ipcMain.handle(IPC.updateInstall, () => {
+    const started = updater?.install() ?? false;
+    if (started) {
+      quitting = true;
+      app.quit();
+    }
+    return started;
   });
 
   ipcMain.handle(IPC.connectionInfo, () => bridge.connectionInfoText());
@@ -325,6 +433,10 @@ function rebuildTrayMenu(): void {
       running
         ? { label: '터널 중지', click: () => void stopTunnel() }
         : { label: '터널 시작', click: () => void startTunnel() },
+      {
+        label: config.screenCaptureEnabled ? '화면 읽기 끄기' : '화면 읽기 켜기',
+        click: () => setScreenCapture(config.screenCaptureEnabled !== true),
+      },
       { label: '긴급 차단 (터널 끄기 + 토큰 폐기)', click: () => void killSwitch() },
       { type: 'separator' },
       {
@@ -348,7 +460,7 @@ function createTray(): void {
 
 function showWindow(): void {
   if (!mainWindow || mainWindow.isDestroyed()) {
-    createWindow();
+    createWindow(true);
     return;
   }
   if (mainWindow.isMinimized()) mainWindow.restore();
@@ -356,13 +468,14 @@ function showWindow(): void {
   mainWindow.focus();
 }
 
-function createWindow(): void {
+function createWindow(show = true): void {
   mainWindow = new BrowserWindow({
-    width: 1120,
-    height: 800,
-    minWidth: 880,
-    minHeight: 640,
-    backgroundColor: '#0b0d13',
+    width: 1180,
+    height: 840,
+    minWidth: 900,
+    minHeight: 660,
+    show,
+    backgroundColor: '#08090d',
     title: 'PickleLink',
     icon: nativeImage.createFromDataURL(TRAY_ICON_DATA_URL),
     autoHideMenuBar: true,
@@ -424,7 +537,10 @@ async function bootstrap(): Promise<void> {
     deviceName: config.deviceName,
     version: APP_VERSION,
     token: reuse,
+    screenCaptureEnabled: config.screenCaptureEnabled === true,
+    screen: screenHooks,
     onLog: logEntry,
+    onActivity: (activity) => droplet({ title: '백그라운드 작업 시작', detail: activity.detail, kind: activity.kind }),
     requestApproval: (request) => {
       return new Promise<boolean>((resolve) => {
         pendingApprovals.push(request);
@@ -462,7 +578,26 @@ async function bootstrap(): Promise<void> {
   saveConfig();
 
   registerIpc();
-  createWindow();
+
+  overlay = new DropletOverlay({
+    preloadPath: path.join(__dirname, '../preload/overlay.js'),
+    devUrl: DEV_URL,
+  });
+  overlay.create();
+
+  updater = new UpdateController(
+    (state) => {
+      updateState = state;
+      broadcast(IPC.updateState, state);
+      broadcast(IPC.stateUpdate, buildState());
+    },
+    { autoCheck: config.updateAutoCheck !== false },
+  );
+  updater.init();
+  updateState = updater.snapshot;
+
+  const launchedHidden = process.argv.includes('--hidden') && config.onboardingCompleted === true;
+  createWindow(!launchedHidden);
   createTray();
 
   if (config.tunnelAutoStart) {
@@ -487,12 +622,13 @@ if (!gotLock) {
   });
 
   app.on('window-all-closed', () => {
-    // 트레이에 상주하므로 창을 닫아도 종료하지 않는다 (macOS 제외 처리는 트레이 미지원 시).
+    // 트레이에 상주하므로 창을 닫아도 종료하지 않는다 (macOS 트레이 미지원 시만 종료).
     if (process.platform === 'darwin' && tray === null) app.quit();
   });
 
   app.on('will-quit', () => {
     void tunnel.stop();
     void bridge?.stop();
+    overlay?.destroy();
   });
 }

@@ -9,6 +9,11 @@ files:
   - package.json
   - '!**/*.map'
 asar: true
+# GitHub Releases 기반 자동 업데이트 (electron-updater 가 app-update.yml / latest.yml 을 사용)
+publish:
+  provider: github
+  owner: yhs0719yhs
+  repo: pickle-link
 win:
   icon: build/icon.ico
   target:
@@ -26,6 +31,8 @@ nsis:
   createStartMenuShortcut: true
   shortcutName: PickleLink
   artifactName: PickleLink-Setup-${version}.${ext}
+  # 자동 업데이트가 설치 파일을 조용히 실행할 수 있게 합니다.
+  differentialPackage: true
 portable:
   artifactName: PickleLink-Portable-${version}.${ext}
 mac:

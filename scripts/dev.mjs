@@ -38,12 +38,13 @@ const shared = {
   target: 'node20',
   format: 'cjs',
   sourcemap: true,
-  external: ['electron'],
+  external: ['electron', 'electron-updater'],
   logLevel: 'info',
 };
 
 await build({ ...shared, entryPoints: ['src/main/index.ts'], outfile: 'dist/main/index.js' });
 await build({ ...shared, entryPoints: ['src/preload/index.ts'], outfile: 'dist/preload/index.js' });
+await build({ ...shared, entryPoints: ['src/preload/overlay.ts'], outfile: 'dist/preload/overlay.js' });
 
 const vite = run('npx', ['vite', '--port', String(VITE_PORT), '--strictPort']);
 void vite;

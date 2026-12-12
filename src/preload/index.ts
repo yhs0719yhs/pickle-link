@@ -1,5 +1,13 @@
 import { contextBridge, ipcRenderer } from 'electron';
-import { IPC, type AppState, type ExecMode, type RequestLogEntry, type ApprovalRequest } from '../shared/types.js';
+import {
+  IPC,
+  type AppState,
+  type ExecMode,
+  type RequestLogEntry,
+  type ApprovalRequest,
+  type ScreenPreview,
+  type UpdateState,
+} from '../shared/types.js';
 
 const api = {
   getState: (): Promise<AppState> => ipcRenderer.invoke(IPC.stateGet),
@@ -16,6 +24,14 @@ const api = {
   copyText: (text?: string): Promise<boolean> => ipcRenderer.invoke(IPC.copyText, text),
   openExternal: (url: string): Promise<boolean> => ipcRenderer.invoke(IPC.openExternal, url),
   respondApproval: (id: string, approved: boolean): Promise<boolean> => ipcRenderer.invoke(IPC.approvalRespond, id, approved),
+  setScreenCapture: (enabled: boolean): Promise<AppState> => ipcRenderer.invoke(IPC.screenToggle, enabled),
+  previewScreen: (): Promise<ScreenPreview> => ipcRenderer.invoke(IPC.screenPreview),
+  setAutoLaunch: (enabled: boolean): Promise<AppState> => ipcRenderer.invoke(IPC.autoLaunchToggle, enabled),
+  completeOnboarding: (completed = true): Promise<AppState> => ipcRenderer.invoke(IPC.onboardingComplete, completed),
+  restartOnboarding: (): Promise<AppState> => ipcRenderer.invoke(IPC.onboardingRestart),
+  checkUpdate: (): Promise<UpdateState> => ipcRenderer.invoke(IPC.updateCheck),
+  downloadUpdate: (): Promise<UpdateState> => ipcRenderer.invoke(IPC.updateDownload),
+  installUpdate: (): Promise<boolean> => ipcRenderer.invoke(IPC.updateInstall),
   quit: (): Promise<boolean> => ipcRenderer.invoke(IPC.quit),
   onStateUpdate: (callback: (state: AppState) => void) => {
     const listener = (_event: unknown, state: AppState) => callback(state);
@@ -36,6 +52,13 @@ const api = {
     ipcRenderer.on(IPC.approvalRequest, listener);
     return () => {
       ipcRenderer.removeListener(IPC.approvalRequest, listener);
+    };
+  },
+  onUpdate: (callback: (state: UpdateState) => void) => {
+    const listener = (_event: unknown, state: UpdateState) => callback(state);
+    ipcRenderer.on(IPC.updateState, listener);
+    return () => {
+      ipcRenderer.removeListener(IPC.updateState, listener);
     };
   },
 };

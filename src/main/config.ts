@@ -11,6 +11,14 @@ export interface StoredConfig {
   tokenHash?: string;
   tokenSealed?: string;
   tunnelAutoStart?: boolean;
+  /** 화면 읽기(/api/screen) 허용 여부 — 기본 꺼짐 */
+  screenCaptureEnabled?: boolean;
+  /** 4단계 온보딩을 끝까지 봤는지 */
+  onboardingCompleted?: boolean;
+  /** Windows 시작 시 자동 실행 */
+  autoLaunched?: boolean;
+  /** 앱을 시작할 때 새 버전을 자동으로 확인할지 */
+  updateAutoCheck?: boolean;
 }
 
 export function defaultConfig(homeBase: string): StoredConfig {
@@ -21,11 +29,19 @@ export function defaultConfig(homeBase: string): StoredConfig {
     roots: [path.join(homeBase, 'Documents'), path.join(homeBase, 'Desktop')].filter((p) => fs.existsSync(p)),
     execMode: 'off',
     tunnelAutoStart: false,
+    screenCaptureEnabled: false,
+    onboardingCompleted: false,
+    autoLaunched: false,
+    updateAutoCheck: true,
   };
 }
 
 export function configPath(dir: string): string {
   return path.join(dir, 'config.json');
+}
+
+function bool(value: unknown, fallback: boolean): boolean {
+  return typeof value === 'boolean' ? value : fallback;
 }
 
 export function readConfig(dir: string, homeBase: string): StoredConfig {
@@ -40,6 +56,10 @@ export function readConfig(dir: string, homeBase: string): StoredConfig {
       roots: Array.isArray(raw.roots) ? raw.roots.filter((r): r is string => typeof r === 'string') : base.roots,
       execMode: raw.execMode === 'approve' || raw.execMode === 'auto' ? raw.execMode : 'off',
       port: typeof raw.port === 'number' && raw.port > 0 && raw.port < 65536 ? raw.port : base.port,
+      screenCaptureEnabled: bool(raw.screenCaptureEnabled, base.screenCaptureEnabled ?? false),
+      onboardingCompleted: bool(raw.onboardingCompleted, base.onboardingCompleted ?? false),
+      autoLaunched: bool(raw.autoLaunched, base.autoLaunched ?? false),
+      updateAutoCheck: bool(raw.updateAutoCheck, base.updateAutoCheck ?? true),
     };
   } catch {
     return defaultConfig(homeBase);

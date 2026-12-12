@@ -1,10 +1,25 @@
 # PickleLink
 
 **클라우드 AI 피클(Pickle)이 내 PC와 안전하게 연결되는 가장 간단한 방법.**
-PickleLink는 내 컴퓨터에서만 열리는 작은 로컬 API를 만들고, Cloudflare Tunnel로 그 API를 HTTPS 주소로 노출합니다. 피클은 토큰 하나로 그 주소에 접근해 **허용한 폴더의 파일을 읽고 쓰고, 필요하면 명령을 실행**할 수 있습니다.
+PickleLink는 내 컴퓨터에서만 열리는 작은 로컬 API를 만들고, Cloudflare Tunnel로 그 API를 HTTPS 주소로 노출합니다. 피클은 토큰 하나로 그 주소에 접근해 **허용한 폴더의 파일을 읽고 쓰고, 필요하면 명령을 실행하고, 화면을 볼 수 있습니다**.
 
 > Windows · macOS · Linux 데스크톱 앱 (Electron + React + TypeScript)
-> 트레이 상주 · 원클릭 터널 · 실시간 요청 로그 · 3단계 명령 실행 모드 · 긴급 차단
+> 4단계 온보딩 · 상주 셸 세션 · 화면 읽기 · 다이나믹 아일랜드 물방울 알림 · GitHub 자동 업데이트
+
+---
+
+## v0.2.0 에서 새로워진 것
+
+| 항목 | 내용 |
+| --- | --- |
+| ⚡ **빨라진 명령 실행** | 매 요청마다 셸 프로세스를 새로 띄우지 않고 **상주 셸 세션(워커 2개)** 에서 실행합니다. Windows 에서 특히 큰 차이가 납니다. 타임아웃·크래시 시 세션을 죽이고 자동으로 새로 띄웁니다. |
+| 📦 **바이너리 전송** | `/api/files/read-raw`, `/api/files/write-raw` 로 base64·JSON 없이 원본 바이트를 스트리밍합니다. 큰 이미지·영상·압축 파일이 훨씬 빠릅니다. (기존 `/api/files/read`·`/write` 도 그대로 동작) |
+| 🌐 **터널 최적화** | cloudflared 를 `--protocol quic` 으로 먼저 붙이고, UDP 가 막히면 조용히 기본 프로토콜로 되돌아갑니다. HTTP keep-alive 도 길게 잡습니다. |
+| 👀 **화면 읽기** | 피클이 `/api/screen` 으로 현재 모니터(또는 지정한 창)를 PNG 로 받아 봅니다. **기본은 꺼짐**이고, 앱에서 켜야만 동작합니다(꺼져 있으면 403). |
+| 🚀 **4단계 온보딩** | 환영 → 설치·권한 → 연결 프롬프트 전달 → 대시보드. 처음 한 번만 보면 다음 실행부터는 바로 대시보드입니다. |
+| 🫧 **물방울 알림** | 피클이 백그라운드 작업을 시작하면 모니터 위에서 물방울처럼 알약이 떨어져 내려왔다가 약 2.5초 뒤 위로 스르륵 사라집니다. 클릭을 가로채지 않는 별도 투명 창입니다. |
+| 🖥️ **시각적 대시보드** | 연결 펄스 링, 업타임·권한 배지, 실시간 작업 타임라인. 창을 닫아도 트레이에서 계속 실행되며 **Windows 시작 시 자동 실행** 토글이 있습니다. |
+| 🔄 **자동 업데이트** | `electron-updater` 로 GitHub Release 의 새 버전을 감지하고, 대시보드에서 원클릭으로 내려받아 재시작·설치합니다. |
 
 ---
 
@@ -14,7 +29,7 @@ PickleLink는 내 컴퓨터에서만 열리는 작은 로컬 API를 만들고, C
 PickleLink는 그 사이를 잇는 **다리**입니다.
 
 ```
-[피클 (클라우드)]  --HTTPS-->  [trycloudflare.com]  --터널-->  [PickleLink (내 PC)]  -->  허용 폴더
+[피클 (클라우드)]  --HTTPS-->  [trycloudflare.com]  --QUIC/HTTP2 터널-->  [PickleLink (내 PC)]  -->  허용 폴더 · 셸 · 화면
                                     ↑
                         cloudflared가 자동으로 연결
 ```
@@ -29,13 +44,18 @@ PickleLink는 그 사이를 잇는 **다리**입니다.
 
 | 기능 | 설명 |
 | --- | --- |
-| 로컬 브리지 API | `/health`, `/api/info`, `/api/files/list·read·write·search`, `/api/exec` |
-| Cloudflare Quick Tunnel | cloudflared 자동 탐색, 없으면 앱에서 **원클릭 다운로드**, 시작/중지, HTTPS URL 자동 파싱 |
-| 시스템 트레이 | 창을 닫아도 상주. 트레이에서 창 열기 / 연결 정보 복사 / 터널 시작·중지 / 긴급 차단 / 완전 종료 |
-| 연결 정보 복사 | 주소 + 토큰 + 기기명 + API 안내를 한 번에 클립보드로 |
+| 로컬 브리지 API | `/health`, `/api/info`, `/api/files/list·read·read-raw·write·write-raw·search`, `/api/exec`, `/api/screen`, `/api/screen/windows` |
+| 상주 셸 워커 | 명령을 상주 세션에서 실행(기본). `persistentShell` 을 끄면 예전처럼 매번 새 프로세스 |
+| Cloudflare Quick Tunnel | cloudflared 자동 탐색, 없으면 앱에서 **원클릭 다운로드**, QUIC 우선 → 자동 폴백, 시작/중지 |
+| 화면 읽기 | `desktopCapturer` 로 모니터/창을 PNG 캡처. **기본 꺼짐**, 403 응답으로 차단 |
+| 4단계 온보딩 | 환영 → 설치·권한(폴더·명령 모드·화면 읽기) → 연결 프롬프트 복사 → 대시보드 |
+| 물방울 알림 | 작업 시작 시 모니터 상단 중앙에 투명·alwaysOnTop·click-through 알약이 내려왔다 올라감 |
+| 시스템 트레이 | 창을 닫아도 상주. 열기 / 연결 정보 복사 / 터널 시작·중지 / 화면 읽기 토글 / 긴급 차단 / 완전 종료 |
+| 시작 시 자동 실행 | `app.setLoginItemSettings` — 로그인하면 트레이에서 조용히 시작(`--hidden`) |
 | 허용 폴더 관리 | 폴더 추가/삭제 UI. **그 밖의 경로는 전부 403** |
 | 명령 실행 3단계 | 꺼짐(기본) / 매번 승인(창에서 직접 승인) / 허용 폴더 자동 실행 |
-| 실시간 로그 | 모든 요청의 시각·메서드·경로·상태·응답 시간 |
+| 실시간 타임라인 | 모든 요청의 시각·메서드·경로·상태·응답 시간 |
+| 자동 업데이트 | GitHub Release 기반 `electron-updater` (설치판은 원클릭, 포터블은 릴리즈 안내) |
 | 긴급 차단 | 터널 즉시 종료 + 토큰 무효화 (한 번의 클릭) |
 
 ---
@@ -47,9 +67,10 @@ PickleLink는 "편의를 위해 PC를 열어주는 앱"이 아니라, **열어�
 - **Bearer 토큰 인증**: 256비트 랜덤 토큰(`pk_…`). 디스크에는 SHA-256 해시와 OS 암호화(Windows DPAPI / macOS Keychain)된 암호문만 저장하고, 평문은 메모리에만 둡니다. 앱에서 토큰 재발급·폐기 가능.
 - **경로 화이트리스트**: 허용 폴더 밖 경로, `..` 탈출, URL 인코딩(`%2e%2e`) 및 이중 인코딩 우회, 심볼릭 링크 탈출(`realpath` 기준)을 모두 거부합니다. Windows/macOS는 대소문자까지 정규화해 비교합니다.
 - **민감 경로 기본 차단**: `.ssh`, `.aws`, `.gnupg`, `.kube`, `.docker`, `.azure`, `.npmrc`, `.pypirc`, `.netrc`, SSH 개인키, 브라우저 쿠키·비밀번호(`Login Data`, `Cookies`, `Web Data`, `Local State`, `key4.db`), `C:\Windows`·`System32`, macOS `Keychains`, POSIX `/etc`·`/root`·`/proc`·`/sys` 등.
-- **명령 실행 기본 OFF**: 켜더라도 작업 폴더는 허용 폴더 안이어야 하고, 타임아웃(기본 30초)·출력 크기 제한(1MB)이 걸립니다. "매번 승인" 모드에서는 앱 창에서 사람이 승인해야 실행됩니다.
+- **화면 읽기 기본 OFF**: 켜지 않으면 `/api/screen` 은 `403 screen_disabled`. 켜고 끄는 즉시 반영되고 트레이에서도 토글됩니다. Windows 잠금 화면·절전 상태는 OS가 검은 화면만 주므로 캡처되지 않습니다.
+- **명령 실행 기본 OFF**: 켜더라도 작업 폴더는 허용 폴더 안이어야 하고, 타임아웃(기본 30초)·출력 크기 제한(1MB)이 걸립니다. "매번 승인" 모드에서는 앱 창에서 사람이 승인해야 실행됩니다. 상주 셸 세션도 같은 규칙을 그대로 따릅니다.
 - **CORS 없음 + 토큰 필수**: 브라우저 페이지가 몰래 호출해도 응답을 읽을 수 없습니다.
-- **감사 로그**: 모든 요청이 앱에 남습니다.
+- **감사 로그**: 모든 요청이 앱 타임라인에 남습니다.
 
 > ⚠️ Quick Tunnel(`trycloudflare.com`) 주소는 터널을 켤 때마다 바뀌고, URL을 아는 사람은 토큰 없이는 아무것도 못 합니다. 토큰이 유출된 것 같으면 **긴급 차단** 후 재발급하세요.
 
@@ -58,21 +79,32 @@ PickleLink는 "편의를 위해 PC를 열어주는 앱"이 아니라, **열어�
 ## 설치 (Windows)
 
 1. [Releases](https://github.com/yhs0719yhs/pickle-link/releases) 에서 내려받습니다.
-   - `PickleLink-Setup-<버전>.exe` — 설치판 (시작 메뉴·바탕화면 바로가기)
-   - `PickleLink-Portable-<버전>.exe` — 설치 없이 실행하는 포터블판
-2. 실행하면 창이 뜨고 트레이에 상주합니다.
+   - `PickleLink-Setup-<버전>.exe` — 설치판 (시작 메뉴·바탕화면 바로가기, **자동 업데이트 지원**)
+   - `PickleLink-Portable-<버전>.exe` — 설치 없이 실행하는 포터블판 (자동 업데이트는 지원하지 않습니다)
+2. 실행하면 **4단계 온보딩**이 시작됩니다.
 3. SmartScreen 경고가 뜨면 "추가 정보 → 실행"을 선택하세요. (코드 서명 인증서가 없는 개인 빌드입니다.)
 
 macOS/Linux는 소스에서 빌드할 수 있습니다(아래 참고). Windows용 cloudflared는 앱이 공식 릴리즈에서 자동으로 내려받습니다.
 
 ---
 
-## 사용법 (5단계)
+## 사용법
 
-1. **허용 폴더 추가** — 피클이 다뤄도 되는 폴더(예: `문서`, 프로젝트 폴더)만 추가하세요.
-2. **명령 실행 모드 선택** — 처음에는 `매번 승인`을 권장합니다.
-3. **터널 시작** — cloudflared가 없으면 `cloudflared 원클릭 설치`를 먼저 누릅니다. `https://….trycloudflare.com` 주소가 뜹니다.
-4. **"피클에게 보낼 연결 정보 복사"** — 아래와 같은 내용이 클립보드에 복사됩니다. 피클 채팅에 그대로 붙여넣으면 끝.
+### 1) 온보딩 (첫 실행)
+
+1. **환영합니다** — `시작하기`
+2. **설치 & 권한** — cloudflared 상태 확인/원클릭 설치 → 허용 폴더 추가, 명령 실행 모드(`꺼짐 / 매번 승인 / 자동`), 화면 읽기 토글 + 캡처 테스트
+3. **연결 전달** — 피클에게 넘겨줄 프롬프트가 그대로 뜹니다. `프롬프트 복사` → 피클 채팅에 붙여넣기 → `끝내기`
+4. **대시보드** — 이후 실행부터는 바로 대시보드로 들어옵니다. (설정 카드에서 "온보딩 처음부터 다시 보기" 가능)
+
+### 2) 평소
+
+- **터널 시작** → `https://….trycloudflare.com` 주소가 뜹니다. (없으면 `cloudflared 원클릭 설치`)
+- **"피클에게 보낼 연결 정보 복사"** → 프롬프트를 피클 채팅에 붙여넣기
+- 피클이 작업을 시작하면 화면 위로 **물방울 알림**이 내려옵니다.
+- 끝나면 터널 중지 또는 **긴급 차단**.
+
+복사되는 프롬프트는 이런 모양입니다.
 
 ```
 PickleLink 연결 정보
@@ -82,13 +114,12 @@ PickleLink 연결 정보
 허용 폴더:
   1. C:\Users\me\Documents
 명령 실행: 매번 승인
+화면 읽기: 꺼짐
 
 사용법 (Bearer 인증):
   curl -H "Authorization: Bearer <토큰>" https://…/api/info
   ...
 ```
-
-5. **끝나면** 터널 중지 또는 **긴급 차단**(터널 종료 + 토큰 폐기).
 
 ---
 
@@ -98,14 +129,18 @@ PickleLink 연결 정보
 
 | Method | Path | 설명 |
 | --- | --- | --- |
-| GET | `/health` | 상태 확인 |
+| GET | `/health` | 상태 확인 (인증 불필요, 업타임 포함) |
 | GET | `/api/help` | API 안내(JSON) |
-| GET | `/api/info` | 기기 이름, OS, 허용 폴더, 명령 실행 모드 |
+| GET | `/api/info` | 기기 이름, OS, 허용 폴더, 명령 실행 모드, **화면 읽기 상태** |
 | GET | `/api/files/list?path=` | 폴더 항목 목록 (`root=` 로 허용 폴더 id 지정 가능) |
-| GET | `/api/files/read?path=&encoding=utf8\|base64&maxBytes=` | 파일 읽기 |
-| POST | `/api/files/write` | `{ "path": "...", "content": "...", "encoding": "utf8\|base64", "createParents": true }` |
-| GET | `/api/files/search?q=&path=&mode=name\|content\|both&maxResults=` | 이름/내용 검색 |
-| POST | `/api/exec` | `{ "command": "...", "cwd": "...", "timeoutMs": 30000 }` |
+| GET | `/api/files/read?path=&encoding=utf8\|base64&maxBytes=` | 파일 읽기 (JSON) |
+| GET | `/api/files/read-raw?path=&maxBytes=` | **파일 원본 바이트 스트림** (`Content-Type` 자동, 큰 파일용) |
+| POST | `/api/files/write` | `{ "path": "...", "content": "...", "encoding": "utf8\|base64" }` |
+| POST | `/api/files/write-raw?path=&createParents=0` | **요청 본문을 그대로 파일로 저장** (바이너리) |
+| GET | `/api/files/search?q=&path=&mode=name\|content\|both` | 이름/내용 검색 |
+| POST | `/api/exec` | `{ "command": "...", "cwd": "...", "timeoutMs": 30000 }` — 상주 셸 세션에서 실행 |
+| GET | `/api/screen?display=&window=&maxWidth=&format=json` | 화면/창 **PNG 캡처** (화면 읽기 허용 시) |
+| GET | `/api/screen/windows` | 캡처 가능한 화면·창 목록 |
 
 ```bash
 TOKEN=pk_...
@@ -115,13 +150,20 @@ curl -s $BASE/health
 curl -s -H "Authorization: Bearer $TOKEN" $BASE/api/info
 curl -s -H "Authorization: Bearer $TOKEN" "$BASE/api/files/list?path=/home/me/Documents"
 curl -s -H "Authorization: Bearer $TOKEN" "$BASE/api/files/read?path=/home/me/Documents/todo.md"
-curl -s -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
-  -d '{"path":"/home/me/Documents/memo.md","content":"# 피클이 씀"}' $BASE/api/files/write
+
+# 큰 파일은 원본 그대로 (base64 없음)
+curl -s -H "Authorization: Bearer $TOKEN" "$BASE/api/files/read-raw?path=/home/me/Pictures/shot.png" -o shot.png
+curl -s -H "Authorization: Bearer $TOKEN" --data-binary @shot.png \
+  "$BASE/api/files/write-raw?path=/home/me/Pictures/copy.png"
+
 curl -s -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
   -d '{"command":"git status"}' $BASE/api/exec
+
+# 화면 읽기(앱에서 켠 경우)
+curl -s -H "Authorization: Bearer $TOKEN" "$BASE/api/screen" -o screen.png
 ```
 
-응답 상태 코드: `200/201` 성공, `400` 잘못된 요청, `401` 토큰 없음/틀림, `403` 허용 폴더 밖·민감 경로·명령 꺼짐, `404` 없음, `409` 허용 폴더 없음, `422` 명령 실패.
+응답 상태 코드: `200/201` 성공, `400` 잘못된 요청, `401` 토큰 없음/틀림, `403` 허용 폴더 밖·민감 경로·명령 꺼짐·화면 읽기 꺼짐, `404` 없음, `409` 허용 폴더 없음, `413` 본문/명령이 너무 큼, `422` 명령 실패, `503` 이 환경에서 화면 캡처 불가.
 
 ---
 
@@ -131,8 +173,8 @@ curl -s -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
 npm install
 npm run dev        # Vite 개발 서버 + Electron
 npm run typecheck  # tsc --noEmit
-npm test           # Vitest (경로 탈출·토큰·API 통합 테스트 56개)
-npm run build      # dist/main, dist/preload, dist/renderer
+npm test           # Vitest (경로 탈출·토큰·API·상주 셸 세션·바이너리·화면 읽기 89개)
+npm run build      # dist/main, dist/preload, dist/renderer(index + overlay)
 npm run dist:win   # Windows NSIS + Portable (.exe)
 npm run dist:linux # Linux AppImage
 ```
@@ -143,14 +185,18 @@ npm run dist:linux # Linux AppImage
 src/
   main/                 Electron 메인 프로세스
     bridge/server.ts    로컬 브리지 API (Node http, 의존성 없음)
-    bridge/exec.ts      명령 실행 (타임아웃·출력 제한)
+    bridge/exec.ts      명령 실행 (타임아웃·출력 제한, 한 번짜리 실행기)
+    bridge/shell-worker.ts 상주 셸 세션·워커 풀 (속도 개선, 자동 복구)
+    capture.ts          desktopCapturer 화면/창 캡처
+    overlay.ts          다이나믹 아일랜드 "물방울" 오버레이 창
+    updater.ts          electron-updater (GitHub Release) 자동 업데이트
     security/token.ts   토큰 생성·해시·상수시간 비교
     security/paths.ts   경로 화이트리스트·심볼릭 링크 방어
     security/sensitive.ts 민감 경로 정책
-    cloudflared.ts      바이너리 탐색·다운로드·Quick Tunnel
+    cloudflared.ts      바이너리 탐색·다운로드·Quick Tunnel (QUIC → 폴백)
     config.ts           설정 저장 (0600)
-  preload/              contextBridge API
-  renderer/             React + Tailwind UI
+  preload/              contextBridge API (index, overlay)
+  renderer/             React + Tailwind UI (온보딩 · 대시보드 · 오버레이)
   shared/types.ts       공용 타입
 tests/                  Vitest
 .github/workflows/      Windows 릴리즈 자동 빌드
@@ -159,10 +205,11 @@ tests/                  Vitest
 ### 릴리즈
 
 ```bash
-git tag v0.1.1 && git push origin v0.1.1
+npm version 0.2.0 --no-git-tag-version   # package.json 버전
+git tag v0.2.0 && git push origin main v0.2.0
 ```
 
-태그를 푸시하면 GitHub Actions가 `ubuntu-latest`에서 타입체크·테스트·빌드를 검증하고, `windows-latest`에서 NSIS 설치판과 포터블 `.exe`를 만들어 Release에 업로드합니다. Linux AppImage도 함께 시도합니다.
+태그를 푸시하면 GitHub Actions가 `ubuntu-latest`에서 타입체크·테스트·빌드를 검증하고, `windows-latest`에서 NSIS 설치판과 포터블 `.exe`, `latest.yml`(자동 업데이트 메타데이터)을 만들어 Release에 업로드합니다. 이미 설치한 앱은 다음 실행 때 새 버전을 감지합니다.
 
 ---
 
@@ -171,6 +218,9 @@ git tag v0.1.1 && git push origin v0.1.1
 - Quick Tunnel은 임시 주소입니다. 고정 도메인이 필요하면 Cloudflare 계정의 Named Tunnel로 확장할 수 있습니다(현재 버전은 Quick Tunnel만 지원).
 - PC가 켜져 있고 PickleLink가 실행 중일 때만 연결됩니다.
 - 서버는 `127.0.0.1`에만 바인딩되므로 LAN의 다른 기기에서는 직접 접근할 수 없습니다.
+- 화면 읽기는 Windows 잠금 화면(`Win+L`)·절전 상태에서 캡처되지 않습니다. macOS는 시스템 설정의 "화면 기록" 권한이 필요합니다.
+- 포터블 실행판은 자동 업데이트 대상이 아닙니다(설치판 사용 권장).
+- 상주 셸 세션은 5분간 명령이 없으면 스스로 정리되고, 다음 요청 때 다시 만들어집니다.
 - 명령 실행은 셸을 통해 이뤄집니다. "자동 실행" 모드는 신뢰하는 작업에만 잠시 사용하세요.
 
 ## 라이선스

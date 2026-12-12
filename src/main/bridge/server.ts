@@ -5,6 +5,7 @@ import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import { extractBearer, generateToken, hashToken, verifyToken } from '../security/token.js';
 import { PathGuardError, isInside, resolveSafePath } from '../security/paths.js';
 import { isSensitivePath } from '../security/sensitive.js';
@@ -13,8 +14,33 @@ import {
   DEFAULT_MAX_OUTPUT_BYTES,
   MAX_EXEC_TIMEOUT_MS,
   runCommand,
+  type CommandRunner,
 } from './exec.js';
-import type { AllowedRoot, ApprovalRequest, ExecMode, RequestLogEntry } from '../../shared/types.js';
+import { ShellWorkerPool } from './shell-worker.js';
+import type { AllowedRoot, ApprovalRequest, ExecMode, RequestLogEntry, ServerStats } from '../../shared/types.js';
+
+export interface ScreenSourceInfo {
+  id: string;
+  name: string;
+  kind: 'screen' | 'window';
+  displayId?: string;
+}
+
+export interface ScreenCaptureResult {
+  png: Buffer;
+  width: number;
+  height: number;
+  id: string;
+  name: string;
+}
+
+/** Electron 메인 프로세스가 넘겨주는 화면 캡처 구현(desktopCapturer). */
+export interface ScreenHooks {
+  capture(options: { windowId?: string; displayId?: string; maxWidth?: number; maxHeight?: number }): Promise<ScreenCaptureResult>;
+  list(): Promise<ScreenSourceInfo[]>;
+}
+
+export type ActivityKind = 'exec' | 'files' | 'screen' | 'info';
 
 export interface BridgeServerOptions {
   host?: string;
@@ -29,11 +55,21 @@ export interface BridgeServerOptions {
   execTimeoutMs?: number;
   maxReadBytes?: number;
   maxWriteBytes?: number;
+  maxRawWriteBytes?: number;
   approvalTimeoutMs?: number;
+  /** 상주 셸 워커 사용 여부 (기본 true). false 면 v0.1 처럼 매번 새 프로세스. */
+  persistentShell?: boolean;
+  shellPoolSize?: number;
+  /** 직접 만든 실행기를 주입 (테스트·대체 구현용) */
+  runner?: CommandRunner;
+  screenCaptureEnabled?: boolean;
+  screen?: ScreenHooks;
   onLog?: (entry: RequestLogEntry) => void;
   onApprovalRequest?: (request: ApprovalRequest) => void;
   requestApproval?: (request: ApprovalRequest) => Promise<boolean>;
   onTokenRotated?: (token: string) => void;
+  /** 피클이 실제 작업을 시작할 때 알림(다이나믹 아일랜드 물방울)용 */
+  onActivity?: (activity: { kind: ActivityKind; detail: string }) => void;
 }
 
 interface Ctx {
@@ -42,8 +78,37 @@ interface Ctx {
 
 const DEFAULT_READ_BYTES = 2 * 1024 * 1024;
 const DEFAULT_WRITE_BYTES = 8 * 1024 * 1024;
+const DEFAULT_RAW_WRITE_BYTES = 512 * 1024 * 1024;
 const MAX_LIST_ENTRIES = 1_000;
 const SEARCH_SKIP_DIRS = new Set(['node_modules', '.git', 'dist', 'build', '.next', '.venv', 'venv', '__pycache__', '.cache']);
+
+const MIME: Record<string, string> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.bmp': 'image/bmp',
+  '.svg': 'image/svg+xml',
+  '.pdf': 'application/pdf',
+  '.mp4': 'video/mp4',
+  '.webm': 'video/webm',
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+  '.zip': 'application/zip',
+  '.gz': 'application/gzip',
+  '.7z': 'application/x-7z-compressed',
+  '.exe': 'application/vnd.microsoft.portable-executable',
+  '.json': 'application/json',
+  '.txt': 'text/plain; charset=utf-8',
+  '.md': 'text/markdown; charset=utf-8',
+  '.csv': 'text/csv; charset=utf-8',
+};
+
+export function mimeForFile(file: string): string {
+  const ext = path.extname(file).toLowerCase();
+  return MIME[ext] ?? 'application/octet-stream';
+}
 
 export function rootIdFor(rootPath: string): string {
   return `r_${createHash('sha256').update(rootPath).digest('hex').slice(0, 10)}`;
@@ -56,6 +121,21 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Cache-Control', 'no-store');
   res.end(payload);
+}
+
+function sendBinary(res: ServerResponse, status: number, body: Buffer, contentType: string): void {
+  res.statusCode = status;
+  res.setHeader('Content-Type', contentType);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('Content-Length', String(body.byteLength));
+  res.end(body);
+}
+
+/** Content-Disposition 에 파일 이름을 안전하게 넣기 (RFC 5987). */
+function contentDisposition(name: string): string {
+  const ascii = name.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_');
+  return `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(name)}`;
 }
 
 async function readBody(req: IncomingMessage, limit: number): Promise<Buffer> {
@@ -84,12 +164,18 @@ export class BridgeServer {
   private readonly execTimeoutMs: number;
   private readonly maxReadBytes: number;
   private readonly maxWriteBytes: number;
+  private readonly maxRawWriteBytes: number;
   private readonly approvalTimeoutMs: number;
   private readonly onLog?: (entry: RequestLogEntry) => void;
   private readonly onApprovalRequest?: (request: ApprovalRequest) => void;
   private readonly requestApprovalHook?: (request: ApprovalRequest) => Promise<boolean>;
   private readonly onTokenRotated?: (token: string) => void;
+  private readonly onActivityHook?: (activity: { kind: ActivityKind; detail: string }) => void;
+  private readonly screenHooks?: ScreenHooks;
+  private readonly runner: CommandRunner | null;
+  private readonly ownsRunner: boolean;
 
+  private screenCaptureEnabled: boolean;
   private deviceNameValue: string | null = null;
   private server: http.Server | null = null;
   private sockets = new Set<import('node:net').Socket>();
@@ -97,6 +183,8 @@ export class BridgeServer {
   private startedAt = 0;
   private publicUrl = '';
   private pendingApprovals = new Map<string, { resolve: (v: boolean) => void; timer: NodeJS.Timeout }>();
+  private statsValue: ServerStats = { total: 0, denied: 0, lastMs: 0, avgMs: 0 };
+  private totalMs = 0;
 
   constructor(options: BridgeServerOptions = {}) {
     this.host = options.host ?? '127.0.0.1';
@@ -105,18 +193,32 @@ export class BridgeServer {
     this.execMode = options.execMode ?? 'off';
     this.token = options.token ?? generateToken();
     this.tokenHash = hashToken(this.token);
-    this.version = options.version ?? '0.1.0';
+    this.version = options.version ?? '0.2.0';
     this.deviceName = options.deviceName ?? os.hostname();
     this.platform = options.platform ?? process.platform;
     this.execTimeoutMs = options.execTimeoutMs ?? DEFAULT_EXEC_TIMEOUT_MS;
     this.maxReadBytes = options.maxReadBytes ?? DEFAULT_READ_BYTES;
     this.maxWriteBytes = options.maxWriteBytes ?? DEFAULT_WRITE_BYTES;
+    this.maxRawWriteBytes = options.maxRawWriteBytes ?? DEFAULT_RAW_WRITE_BYTES;
     this.approvalTimeoutMs = options.approvalTimeoutMs ?? 120_000;
     this.onLog = options.onLog;
     this.onApprovalRequest = options.onApprovalRequest;
     this.requestApprovalHook = options.requestApproval;
     this.onTokenRotated = options.onTokenRotated;
+    this.onActivityHook = options.onActivity;
+    this.screenHooks = options.screen;
+    this.screenCaptureEnabled = options.screenCaptureEnabled === true;
     this.publicUrl = options.publicUrl ?? '';
+    if (options.runner) {
+      this.runner = options.runner;
+      this.ownsRunner = false;
+    } else if (options.persistentShell === false) {
+      this.runner = null;
+      this.ownsRunner = false;
+    } else {
+      this.runner = new ShellWorkerPool({ size: options.shellPoolSize ?? 2, platform: this.platform });
+      this.ownsRunner = true;
+    }
   }
 
   get port(): number {
@@ -139,6 +241,31 @@ export class BridgeServer {
     return this.server !== null;
   }
 
+  get startedAtMs(): number {
+    return this.startedAt;
+  }
+
+  get uptimeSeconds(): number {
+    return this.startedAt ? Math.round((Date.now() - this.startedAt) / 1000) : 0;
+  }
+
+  get stats(): ServerStats {
+    return { ...this.statsValue };
+  }
+
+  /** 상주 셸 워커로 명령을 처리 중인지 */
+  get persistentShell(): boolean {
+    return this.runner?.kind === 'worker';
+  }
+
+  get screenCapture(): boolean {
+    return this.screenCaptureEnabled;
+  }
+
+  get screenAvailable(): boolean {
+    return this.screenHooks !== undefined;
+  }
+
   get rootList(): AllowedRoot[] {
     return this.roots.map((p) => ({ id: rootIdFor(p), path: p, label: path.basename(p) || p }));
   }
@@ -157,6 +284,10 @@ export class BridgeServer {
 
   setDeviceName(name: string): void {
     this.deviceNameValue = name;
+  }
+
+  setScreenCaptureEnabled(enabled: boolean): void {
+    this.screenCaptureEnabled = enabled;
   }
 
   private get device(): string {
@@ -184,6 +315,9 @@ export class BridgeServer {
     const server = http.createServer((req, res) => {
       void this.handle(req, res);
     });
+    // cloudflared(quic/http2) 가 연결을 재사용할 수 있게 keep-alive 를 충분히 길게 둡니다.
+    server.keepAliveTimeout = 65_000;
+    server.headersTimeout = 70_000;
     server.on('connection', (socket) => {
       this.sockets.add(socket);
       socket.on('close', () => this.sockets.delete(socket));
@@ -228,6 +362,7 @@ export class BridgeServer {
       pending.resolve(false);
     }
     this.pendingApprovals.clear();
+    if (this.ownsRunner) this.runner?.dispose?.();
     const server = this.server;
     if (!server) return;
     this.server = null;
@@ -249,6 +384,7 @@ export class BridgeServer {
     const base = this.publicUrl || this.localUrl;
     const roots = this.rootList.map((r, i) => `  ${i + 1}. ${r.path}`).join('\n') || '  (없음)';
     const execLabel = this.execMode === 'off' ? '꺼짐(파일만)' : this.execMode === 'approve' ? '매번 승인' : '허용 폴더 자동 실행';
+    const screenLabel = this.screenCaptureEnabled ? (this.screenHooks ? '허용' : '허용(이 환경에서 캡처 불가)') : '꺼짐';
     return [
       'PickleLink 연결 정보',
       `기기: ${this.device}`,
@@ -256,6 +392,7 @@ export class BridgeServer {
       `토큰: ${this.token || '(차단됨 — 앱에서 재발급 필요)'}`,
       `허용 폴더:\n${roots}`,
       `명령 실행: ${execLabel}`,
+      `화면 읽기: ${screenLabel}`,
       '',
       '사용법 (Bearer 인증):',
       `  curl -H "Authorization: Bearer <토큰>" ${base}/api/info`,
@@ -263,17 +400,36 @@ export class BridgeServer {
       '  GET  /api/info                기기/폴더/설정',
       '  GET  /api/files/list?path=    폴더 목록',
       '  GET  /api/files/read?path=    파일 읽기(utf8|base64)',
+      '  GET  /api/files/read-raw?path= 파일 원본 바이너리 스트림',
       '  POST /api/files/write         파일 쓰기 {path, content, encoding?}',
+      '  POST /api/files/write-raw?path= 파일 쓰기(본문 = 원본 바이트)',
       '  GET  /api/files/search?q=     이름/내용 검색',
       '  POST /api/exec                명령 실행 {command, cwd?}',
+      '  GET  /api/screen              현재 화면 PNG (화면 읽기 허용 시)',
+      '  GET  /api/screen/windows      창 목록',
       '',
+      '명령은 상주 셸 세션에서 실행되어 응답이 빠릅니다.',
       '모든 파일 작업은 허용 폴더 안에서만 동작하고, .ssh·브라우저 비밀번호 같은 민감 경로는 차단됩니다.',
     ].join('\n');
   }
 
   private log(entry: Omit<RequestLogEntry, 'id'>): void {
     const full: RequestLogEntry = { id: randomUUID(), ...entry };
+    this.statsValue.total += 1;
+    if (!entry.ok) this.statsValue.denied += 1;
+    this.totalMs += entry.ms;
+    this.statsValue.lastMs = entry.ms;
+    this.statsValue.avgMs = (this.totalMs / this.statsValue.total) | 0;
     this.onLog?.(full);
+  }
+
+  private activity(kind: ActivityKind, detail: string): void {
+    if (!this.onActivityHook) return;
+    try {
+      this.onActivityHook({ kind, detail: detail.slice(0, 180) });
+    } catch {
+      /* 알림 실패가 요청을 막지 않게 */
+    }
   }
 
   private async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -297,7 +453,7 @@ export class BridgeServer {
       status = this.errorStatus(error);
       const message = error instanceof Error ? error.message : 'internal error';
       const code = error instanceof PathGuardError ? error.code : 'internal_error';
-      sendJson(res, status, { ok: false, error: code, message });
+      if (!res.writableEnded) sendJson(res, status, { ok: false, error: code, message });
     } finally {
       this.log({
         time: Date.now(),
@@ -342,7 +498,13 @@ export class BridgeServer {
 
     if (route === '/health') {
       ctx.summary = '상태 확인';
-      sendJson(res, 200, { ok: true, app: 'PickleLink', version: this.version, time: new Date().toISOString() });
+      sendJson(res, 200, {
+        ok: true,
+        app: 'PickleLink',
+        version: this.version,
+        uptimeSeconds: this.uptimeSeconds,
+        time: new Date().toISOString(),
+      });
       return 200;
     }
 
@@ -372,12 +534,20 @@ export class BridgeServer {
         return this.handleList(res, url, ctx);
       case 'GET /api/files/read':
         return this.handleRead(res, url, ctx);
+      case 'GET /api/files/read-raw':
+        return this.handleReadRaw(res, url, ctx);
       case 'POST /api/files/write':
         return this.handleWrite(req, res, ctx);
+      case 'POST /api/files/write-raw':
+        return this.handleWriteRaw(req, res, url, ctx);
       case 'GET /api/files/search':
         return this.handleSearch(res, url, ctx);
       case 'POST /api/exec':
         return this.handleExec(req, res, url, ctx);
+      case 'GET /api/screen':
+        return this.handleScreen(res, url, ctx);
+      case 'GET /api/screen/windows':
+        return this.handleScreenWindows(res, ctx);
       default:
         ctx.summary = '지원하지 않는 요청';
         sendJson(res, 404, { ok: false, error: 'not_found', message: `${req.method} ${route} 없음` });
@@ -419,9 +589,26 @@ export class BridgeServer {
       arch: process.arch,
       osRelease: os.release(),
       execMode: this.execMode,
+      screenCaptureEnabled: this.screenCaptureEnabled,
+      screenCaptureAvailable: this.screenAvailable,
+      persistentShell: this.persistentShell,
       allowedRoots: this.rootList,
-      endpoints: ['/health', '/api/help', '/api/info', '/api/files/list', '/api/files/read', '/api/files/write', '/api/files/search', '/api/exec'],
-      uptimeSeconds: this.startedAt ? Math.round((Date.now() - this.startedAt) / 1000) : 0,
+      uptimeSeconds: this.uptimeSeconds,
+      stats: this.statsValue,
+      endpoints: [
+        '/health',
+        '/api/help',
+        '/api/info',
+        '/api/files/list',
+        '/api/files/read',
+        '/api/files/read-raw',
+        '/api/files/write',
+        '/api/files/write-raw',
+        '/api/files/search',
+        '/api/exec',
+        '/api/screen',
+        '/api/screen/windows',
+      ],
     };
   }
 
@@ -429,20 +616,25 @@ export class BridgeServer {
     return {
       ok: true,
       app: 'PickleLink',
-      summary: '클라우드 AI(Pickle)가 사용자의 PC에서 허용된 폴더의 파일을 읽고 쓰며, 필요하면 명령을 실행하는 로컬 브리지입니다.',
+      summary: '클라우드 AI(Pickle)가 사용자의 PC에서 허용된 폴더의 파일을 읽고 쓰며, 필요하면 명령을 실행하고 화면을 볼 수 있는 로컬 브리지입니다.',
       auth: '모든 /api 요청은 Authorization: Bearer <토큰> 헤더가 필요합니다. /health만 인증이 없습니다.',
       endpoints: [
         { method: 'GET', path: '/health', desc: '상태 확인 (인증 불필요)' },
-        { method: 'GET', path: '/api/info', desc: '기기 이름, OS, 허용 폴더, 명령 실행 모드' },
+        { method: 'GET', path: '/api/info', desc: '기기 이름, OS, 허용 폴더, 명령 실행 모드, 화면 읽기 상태' },
         { method: 'GET', path: '/api/files/list?path=<절대경로>&root=<루트id>', desc: '폴더 항목 목록' },
         { method: 'GET', path: '/api/files/read?path=<절대경로>&encoding=utf8|base64&maxBytes=', desc: '파일 읽기 (기본 utf8)' },
+        { method: 'GET', path: '/api/files/read-raw?path=<절대경로>', desc: '파일 원본 바이트 스트림 (큰 파일·이미지·영상용)' },
         { method: 'POST', path: '/api/files/write', desc: 'JSON {path, content, encoding?, createParents?} — 파일 쓰기' },
+        { method: 'POST', path: '/api/files/write-raw?path=<절대경로>', desc: '요청 본문을 그대로 파일로 저장 (바이너리)' },
         { method: 'GET', path: '/api/files/search?q=<검색어>&path=<시작폴더>&mode=name|content|both&maxResults=', desc: '파일 이름/내용 검색' },
-        { method: 'POST', path: '/api/exec', desc: 'JSON {command, cwd?, timeoutMs?} — 명령 실행(앱에서 허용한 모드일 때만)' },
+        { method: 'POST', path: '/api/exec', desc: 'JSON {command, cwd?, timeoutMs?} — 명령 실행(앱에서 허용한 모드일 때만, 상주 셸 세션)' },
+        { method: 'GET', path: '/api/screen?display=&window=&maxWidth=', desc: '화면(또는 지정한 창) PNG 캡처 — 앱에서 화면 읽기를 허용해야 함' },
+        { method: 'GET', path: '/api/screen/windows', desc: '캡처 가능한 화면·창 목록' },
       ],
       notes: [
         '허용 폴더 밖의 경로, .. 탈출, 심볼릭 링크 탈출은 403으로 거부됩니다.',
         '.ssh, .aws, 브라우저 쿠키/비밀번호, 시스템 폴더 등 민감 경로는 항상 차단됩니다.',
+        '화면 읽기가 꺼져 있으면 /api/screen 은 403(screen_disabled)을 돌려줍니다.',
         '모든 요청은 앱의 실시간 로그에 기록됩니다.',
       ],
     };
@@ -457,6 +649,7 @@ export class BridgeServer {
       return 400;
     }
     ctx.summary = `폴더 목록: ${target}`;
+    this.activity('files', `폴더 목록 · ${target}`);
     const entries = fs.readdirSync(target, { withFileTypes: true }).slice(0, MAX_LIST_ENTRIES);
     const items = entries
       .map((entry) => {
@@ -506,6 +699,7 @@ export class BridgeServer {
       fs.closeSync(fd);
     }
     ctx.summary = `파일 읽기: ${target}`;
+    this.activity('files', `파일 읽기 · ${target}`);
     sendJson(res, 200, {
       ok: true,
       path: target,
@@ -515,6 +709,50 @@ export class BridgeServer {
       encoding,
       content: encoding === 'base64' ? buffer.toString('base64') : buffer.toString('utf8'),
       mtimeMs: stat.mtimeMs,
+    });
+    return 200;
+  }
+
+  /** 파일을 base64/JSON 없이 원본 바이트로 흘려보냅니다 (큰 파일·이미지·영상용). */
+  private async handleReadRaw(res: ServerResponse, url: URL, ctx: Ctx): Promise<number> {
+    const root = this.pickRoot(url);
+    const target = resolveSafePath(url.searchParams.get('path') ?? '.', this.roots, { platform: this.platform, root });
+    const stat = this.statOrThrow(target);
+    if (stat.isDirectory()) {
+      sendJson(res, 400, { ok: false, error: 'is_directory', message: '폴더는 /api/files/list로 조회하세요.' });
+      return 400;
+    }
+    const requested = Number(url.searchParams.get('maxBytes') ?? stat.size);
+    const bytesToSend = Number.isFinite(requested) && requested > 0 ? Math.min(stat.size, Math.floor(requested)) : stat.size;
+    const truncated = bytesToSend < stat.size;
+
+    ctx.summary = `파일 원본 전송: ${target} (${bytesToSend}B${truncated ? ', 일부' : ''})`;
+    this.activity('files', `파일 전송 · ${path.basename(target)}`);
+
+    const name = path.basename(target);
+    res.statusCode = 200;
+    res.setHeader('Content-Type', mimeForFile(target));
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Content-Length', String(bytesToSend));
+    res.setHeader('X-PickleLink-Path', encodeURIComponent(target));
+    res.setHeader('X-PickleLink-Size', String(stat.size));
+    res.setHeader('X-PickleLink-Truncated', truncated ? '1' : '0');
+    if (url.searchParams.get('download') === '1') res.setHeader('Content-Disposition', contentDisposition(name));
+
+    if (bytesToSend === 0) {
+      res.end();
+      return 200;
+    }
+
+    await new Promise<void>((resolve, reject) => {
+      const stream = fs.createReadStream(target, { start: 0, end: bytesToSend - 1 });
+      stream.on('error', (error) => {
+        if (!res.writableEnded) res.destroy(error);
+        reject(error);
+      });
+      res.on('close', () => resolve());
+      stream.pipe(res);
     });
     return 200;
   }
@@ -566,7 +804,81 @@ export class BridgeServer {
       throw error;
     }
     ctx.summary = `${existed ? '파일 덮어쓰기' : '파일 생성'}: ${target}`;
+    this.activity('files', `파일 쓰기 · ${path.basename(target)}`);
     sendJson(res, existed ? 200 : 201, { ok: true, path: target, bytes: data.byteLength, created: !existed });
+    return existed ? 200 : 201;
+  }
+
+  /** 요청 본문(원본 바이트)을 그대로 파일로 저장합니다. base64 변환·메모리 적재 없이 스트리밍합니다. */
+  private async handleWriteRaw(req: IncomingMessage, res: ServerResponse, url: URL, ctx: Ctx): Promise<number> {
+    const root = this.pickRoot(url);
+    const target = resolveSafePath(url.searchParams.get('path') ?? '', this.roots, { platform: this.platform, root });
+    const existed = fs.existsSync(target);
+    if (existed && fs.statSync(target).isDirectory()) {
+      sendJson(res, 409, { ok: false, error: 'is_directory', message: '같은 이름의 폴더가 있습니다.' });
+      return 409;
+    }
+    const dir = path.dirname(target);
+    if (!fs.existsSync(dir)) {
+      if (url.searchParams.get('createParents') === '0') {
+        sendJson(res, 409, { ok: false, error: 'no_parent', message: '상위 폴더가 없습니다.' });
+        return 409;
+      }
+      fs.mkdirSync(dir, { recursive: true });
+    }
+
+    const limit = this.maxRawWriteBytes;
+    let written = 0;
+    let kept = 0;
+    let tooLarge = false;
+
+    const tmp = path.join(dir, `.picklelink-tmp-${randomUUID()}`);
+    const stream = fs.createWriteStream(tmp, { mode: 0o600 });
+    try {
+      for await (const chunk of req) {
+        const buf = chunk as Buffer;
+        written += buf.byteLength;
+        if (written > limit) {
+          // 한도를 넘는 순간부터는 연결을 끊지 않고 읽어서 버립니다(클라이언트가 413 응답을 받도록).
+          tooLarge = true;
+          continue;
+        }
+        kept += buf.byteLength;
+        if (!stream.write(buf)) await once(stream, 'drain');
+      }
+      await new Promise<void>((resolve, reject) => {
+        stream.once('error', reject);
+        stream.end(() => resolve());
+      });
+    } catch (error) {
+      stream.destroy();
+      await fsp.rm(tmp, { force: true }).catch(() => undefined);
+      const status = this.errorStatus(error);
+      const message = error instanceof Error ? error.message : '파일을 쓰지 못했습니다.';
+      if (!res.writableEnded) sendJson(res, status, { ok: false, error: 'write_failed', message });
+      return status;
+    }
+
+    if (tooLarge) {
+      await fsp.rm(tmp, { force: true }).catch(() => undefined);
+      sendJson(res, 413, {
+        ok: false,
+        error: 'too_large',
+        message: `본문이 너무 큽니다 (최대 ${limit} bytes).`,
+      });
+      return 413;
+    }
+    const bytesWritten = kept;
+    try {
+      fs.renameSync(tmp, target);
+    } catch (error) {
+      await fsp.rm(tmp, { force: true }).catch(() => undefined);
+      throw error;
+    }
+
+    ctx.summary = `${existed ? '파일 덮어쓰기(원본)' : '파일 생성(원본)'}: ${target} (${bytesWritten}B)`;
+    this.activity('files', `파일 쓰기 · ${path.basename(target)}`);
+    sendJson(res, existed ? 200 : 201, { ok: true, path: target, bytes: bytesWritten, created: !existed });
     return existed ? 200 : 201;
   }
 
@@ -583,6 +895,7 @@ export class BridgeServer {
     const root = this.pickRoot(url);
     const start = resolveSafePath(url.searchParams.get('path') ?? '.', this.roots, { platform: this.platform, root });
     ctx.summary = `검색: "${q}" @ ${start}`;
+    this.activity('files', `파일 검색 · ${q}`);
 
     const needle = caseSensitive ? q : q.toLowerCase();
     const results: Array<{ path: string; name: string; type: 'file' | 'dir'; match: 'name' | 'content'; line?: number; preview?: string }> = [];
@@ -711,14 +1024,101 @@ export class BridgeServer {
     }
 
     ctx.summary = `명령 실행: ${body.command}`;
-    const result = await runCommand(body.command, {
+    this.activity('exec', body.command);
+    const execOptions = {
       cwd,
       timeoutMs,
       maxOutputBytes: DEFAULT_MAX_OUTPUT_BYTES,
       platform: this.platform,
-    });
+    };
+    const result = this.runner
+      ? await this.runner.run(body.command, execOptions)
+      : await runCommand(body.command, execOptions);
     sendJson(res, result.ok ? 200 : 422, { ...result, cwd, command: body.command });
     return result.ok ? 200 : 422;
+  }
+
+  private screenGuard(res: ServerResponse, ctx: Ctx): number | null {
+    if (!this.screenCaptureEnabled) {
+      ctx.summary = '화면 읽기 차단(꺼짐)';
+      sendJson(res, 403, {
+        ok: false,
+        error: 'screen_disabled',
+        message: 'PickleLink에서 화면 읽기가 꺼져 있습니다. 앱에서 켜야 합니다.',
+      });
+      return 403;
+    }
+    if (!this.screenHooks) {
+      ctx.summary = '화면 읽기 불가(환경)';
+      sendJson(res, 503, {
+        ok: false,
+        error: 'screen_unavailable',
+        message: '이 실행 환경에서는 화면 캡처를 사용할 수 없습니다.',
+      });
+      return 503;
+    }
+    return null;
+  }
+
+  private async handleScreen(res: ServerResponse, url: URL, ctx: Ctx): Promise<number> {
+    const blocked = this.screenGuard(res, ctx);
+    if (blocked !== null) return blocked;
+    const hooks = this.screenHooks as ScreenHooks;
+
+    const windowId = url.searchParams.get('window') ?? undefined;
+    const displayId = url.searchParams.get('display') ?? undefined;
+    const maxWidth = Number(url.searchParams.get('maxWidth') ?? 0) || undefined;
+    const maxHeight = Number(url.searchParams.get('maxHeight') ?? 0) || undefined;
+
+    ctx.summary = windowId ? `화면 캡처(창 ${windowId})` : '화면 캡처';
+    this.activity('screen', windowId ? `창 캡처 · ${windowId}` : '전체 화면 캡처');
+    try {
+      const shot = await hooks.capture({ windowId, displayId, maxWidth, maxHeight });
+      ctx.summary = `화면 캡처: ${shot.name} (${shot.width}×${shot.height}, ${shot.png.byteLength}B)`;
+      if (url.searchParams.get('format') === 'json') {
+        sendJson(res, 200, {
+          ok: true,
+          id: shot.id,
+          name: shot.name,
+          width: shot.width,
+          height: shot.height,
+          bytes: shot.png.byteLength,
+          pngBase64: shot.png.toString('base64'),
+        });
+        return 200;
+      }
+      res.setHeader('X-PickleLink-Screen', encodeURIComponent(shot.name));
+      res.setHeader('X-PickleLink-Width', String(shot.width));
+      res.setHeader('X-PickleLink-Height', String(shot.height));
+      sendBinary(res, 200, shot.png, 'image/png');
+      return 200;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'capture failed';
+      ctx.summary = `화면 캡처 실패: ${message}`;
+      sendJson(res, 500, { ok: false, error: 'capture_failed', message });
+      return 500;
+    }
+  }
+
+  private async handleScreenWindows(res: ServerResponse, ctx: Ctx): Promise<number> {
+    const blocked = this.screenGuard(res, ctx);
+    if (blocked !== null) return blocked;
+    const hooks = this.screenHooks as ScreenHooks;
+    ctx.summary = '캡처 가능한 화면·창 목록';
+    try {
+      const sources = await hooks.list();
+      sendJson(res, 200, {
+        ok: true,
+        screens: sources.filter((s) => s.kind === 'screen'),
+        windows: sources.filter((s) => s.kind === 'window'),
+        count: sources.length,
+      });
+      return 200;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'list failed';
+      sendJson(res, 500, { ok: false, error: 'capture_failed', message });
+      return 500;
+    }
   }
 
   private async awaitApproval(command: string, cwd: string): Promise<boolean> {

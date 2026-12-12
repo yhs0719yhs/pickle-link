@@ -2,6 +2,30 @@ export type ExecMode = 'off' | 'approve' | 'auto';
 
 export type TunnelStatus = 'stopped' | 'starting' | 'running' | 'error';
 
+export type UpdateStatus =
+  | 'idle'
+  | 'unsupported'
+  | 'checking'
+  | 'available'
+  | 'downloading'
+  | 'downloaded'
+  | 'not-available'
+  | 'error';
+
+export interface UpdateState {
+  status: UpdateStatus;
+  currentVersion: string;
+  /** 새로 내려받을 수 있는 버전 (status === 'available' | 'downloading' | 'downloaded') */
+  version?: string;
+  percent?: number;
+  transferred?: number;
+  total?: number;
+  error?: string;
+  checkedAt?: number;
+  /** 이 빌드에서 자동 업데이트를 쓸 수 없는 이유 (개발 빌드·포터블 실행 등) */
+  note?: string;
+}
+
 export interface AllowedRoot {
   id: string;
   path: string;
@@ -32,6 +56,17 @@ export interface ServerState {
   localUrl: string;
   token: string;
   tokenCreatedAt: number;
+  startedAt: number;
+  uptimeSeconds: number;
+  /** 상주 셸 워커가 명령을 처리 중인지 (체감 속도 개선 상태 표시용) */
+  persistentShell: boolean;
+}
+
+export interface ServerStats {
+  total: number;
+  denied: number;
+  lastMs: number;
+  avgMs: number;
 }
 
 export interface TunnelState {
@@ -41,6 +76,15 @@ export interface TunnelState {
   progress?: number;
   cloudflared: CloudflaredState;
   downloading: boolean;
+  /** quic 로 붙었는지 (프로토콜 최적화 결과) */
+  protocol?: string;
+}
+
+export interface ScreenCaptureState {
+  enabled: boolean;
+  /** 이 실행 환경에서 캡처가 실제로 가능한지 (desktopCapturer 연결 여부) */
+  available: boolean;
+  note?: string;
 }
 
 export interface AppState {
@@ -54,6 +98,11 @@ export interface AppState {
   logs: RequestLogEntry[];
   pendingApprovals: ApprovalRequest[];
   dataDir: string;
+  stats: ServerStats;
+  screenCapture: ScreenCaptureState;
+  onboardingCompleted: boolean;
+  autoLaunch: boolean;
+  update: UpdateState;
 }
 
 export interface ApprovalRequest {
@@ -62,6 +111,21 @@ export interface ApprovalRequest {
   cwd: string;
   createdAt: number;
   expiresAt: number;
+}
+
+export interface OverlayPayload {
+  title: string;
+  detail?: string;
+  kind: 'exec' | 'files' | 'screen' | 'info';
+  token: number;
+}
+
+export interface ScreenPreview {
+  ok: boolean;
+  width: number;
+  height: number;
+  pngBase64?: string;
+  error?: string;
 }
 
 export interface BridgeEventMap {
@@ -91,5 +155,17 @@ export const IPC = {
   openExternal: 'pl:open:external',
   approvalRequest: 'pl:approval:request',
   approvalRespond: 'pl:approval:respond',
+  screenToggle: 'pl:screen:toggle',
+  screenPreview: 'pl:screen:preview',
+  autoLaunchToggle: 'pl:autolaunch:toggle',
+  onboardingComplete: 'pl:onboarding:complete',
+  onboardingRestart: 'pl:onboarding:restart',
+  updateCheck: 'pl:update:check',
+  updateDownload: 'pl:update:download',
+  updateInstall: 'pl:update:install',
+  updateState: 'pl:update:state',
+  overlayShow: 'pl:overlay:show',
+  overlayReady: 'pl:overlay:ready',
+  overlayDone: 'pl:overlay:done',
   quit: 'pl:quit',
 } as const;
