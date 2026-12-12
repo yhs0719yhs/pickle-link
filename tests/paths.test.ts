@@ -110,7 +110,7 @@ describe('isInside', () => {
   });
 
   it('Windows는 대소문자를 구분하지 않는다', () => {
-    expect(isInside('C:\\Users\\Hyeon', 'c:\\users\\hyeon\\Docs', 'win32')).toBe(true);
-    expect(isInside('C:\\Users\\Hyeon', 'C:\\Users\\Hyeon2', 'win32')).toBe(false);
+    expect(isInside('C:\\Users\\User', 'c:\\users\\user\\Docs', 'win32')).toBe(true);
+    expect(isInside('C:\\Users\\User', 'C:\\Users\\User2', 'win32')).toBe(false);
   });
 });

@@ -76,11 +76,11 @@ macOS/Linux는 소스에서 빌드할 수 있습니다(아래 참고). Windows�
 
 ```
 PickleLink 연결 정보
-기기: DESKTOP-HYEONSEO
+기기: DESKTOP-DEMO
 주소(HTTPS): https://tidy-lamp-mint-brave.trycloudflare.com
 토큰: pk_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 허용 폴더:
-  1. C:\Users\hyeon\Documents
+  1. C:\Users\me\Documents
 명령 실행: 매번 승인
 
 사용법 (Bearer 인증):

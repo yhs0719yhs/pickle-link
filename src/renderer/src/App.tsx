@@ -8,7 +8,7 @@ import type { PickleLinkApi } from '../../preload/index';
 
 function createMockApi(): PickleLinkApi {
   const state: AppState = {
-    deviceName: 'DESKTOP-HYEONSEO',
+    deviceName: 'DESKTOP-DEMO',
     version: '0.1.0',
     platform: 'win32',
     server: {
@@ -21,13 +21,13 @@ function createMockApi(): PickleLinkApi {
     tunnel: {
       status: 'running',
       url: 'https://pickle-link-demo.trycloudflare.com',
-      cloudflared: { found: true, path: 'C:\\Users\\hyeon\\AppData\\Roaming\\PickleLink\\cloudflared\\cloudflared.exe' },
+      cloudflared: { found: true, path: 'C:\\Users\\me\\AppData\\Roaming\\PickleLink\\cloudflared\\cloudflared.exe' },
       downloading: false,
     },
     roots: [
-      { id: 'r_1', path: 'C:\\Users\\hyeon\\Documents', label: 'Documents' },
-      { id: 'r_2', path: 'C:\\Users\\hyeon\\Desktop', label: 'Desktop' },
-      { id: 'r_3', path: 'C:\\Users\\hyeon\\projects', label: 'projects' },
+      { id: 'r_1', path: 'C:\\Users\\me\\Documents', label: 'Documents' },
+      { id: 'r_2', path: 'C:\\Users\\me\\Desktop', label: 'Desktop' },
+      { id: 'r_3', path: 'C:\\Users\\me\\projects', label: 'projects' },
     ],
     execMode: 'approve',
     logs: [
@@ -35,11 +35,11 @@ function createMockApi(): PickleLinkApi {
         id: '1',
         time: Date.now() - 8_000,
         method: 'GET',
-        path: '/api/files/list?path=C%3A%5CUsers%5Chyeon%5CDesktop',
+        path: '/api/files/list?path=C%3A%5CUsers%5Cme%5CDesktop',
         status: 200,
         ok: true,
         ms: 12,
-        summary: '폴더 목록: C:\\Users\\hyeon\\Desktop',
+        summary: '폴더 목록: C:\\Users\\me\\Desktop',
       },
       {
         id: '2',
@@ -49,7 +49,7 @@ function createMockApi(): PickleLinkApi {
         status: 201,
         ok: true,
         ms: 31,
-        summary: '파일 생성: C:\\Users\\hyeon\\Documents\\todo.md',
+        summary: '파일 생성: C:\\Users\\me\\Documents\\todo.md',
       },
       {
         id: '3',
@@ -63,7 +63,7 @@ function createMockApi(): PickleLinkApi {
       },
     ],
     pendingApprovals: [],
-    dataDir: 'C:\\Users\\hyeon\\AppData\\Roaming\\PickleLink',
+    dataDir: 'C:\\Users\\me\\AppData\\Roaming\\PickleLink',
   };
   return {
     getState: async () => state,
