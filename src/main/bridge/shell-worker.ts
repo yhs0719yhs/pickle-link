@@ -32,6 +32,11 @@ import {
 export const DEFAULT_IDLE_MS = 5 * 60_000;
 /** 셸 세션을 띄운 뒤 마커 프로토콜이 실제로 도는지 확인하는 데 주는 시간 */
 const PROBE_TIMEOUT_MS = 4_000;
+/**
+ * stdout 과 stderr 는 서로 다른 파이프라서 도착 순서가 보장되지 않습니다.
+ * 종료 마커를 본 뒤에도 stderr 에 남아 있는 조각을 받아 내기 위해 아주 짧게 흘려보냅니다.
+ */
+const MARKER_DRAIN_MS = 30;
 const MAX_STDERR_CHARS = 200_000;
 
 interface ShellSpec {
@@ -101,6 +106,9 @@ interface Running {
   timedOut: boolean;
   /** 진단용 completed 카운터에 포함할지 (프로토콜 확인용 probe 는 제외) */
   count: boolean;
+  /** 마커를 본 뒤 남은 stderr 를 받아 내는 중인지 */
+  draining: boolean;
+  drainTimer: NodeJS.Timeout | null;
   timer: NodeJS.Timeout;
 }
 
@@ -153,6 +161,7 @@ export class ShellWorker implements CommandRunner {
     const running = this.running;
     if (running) {
       clearTimeout(running.timer);
+      if (running.drainTimer) clearTimeout(running.drainTimer);
       this.running = null;
       running.resolve(this.result(running, null, false, 'PickleLink가 종료되어 실행이 중단되었습니다.'));
     }
@@ -242,6 +251,8 @@ export class ShellWorker implements CommandRunner {
         truncated: false,
         timedOut: false,
         count,
+        draining: false,
+        drainTimer: null,
         timer,
       };
       this.clearIdle();
@@ -303,6 +314,16 @@ export class ShellWorker implements CommandRunner {
     const running = this.running;
     if (!running) return;
 
+    if (running.draining) {
+      // 마커 뒤에 도착한 것은 stderr 꼬리뿐입니다(stdout 은 마커가 마지막). 남은 stderr 만 받습니다.
+      if (stream === 'err' && running.errBytes < MAX_STDERR_CHARS) {
+        const room = MAX_STDERR_CHARS - running.errBytes;
+        running.err += chunk.length > room ? chunk.slice(0, room) : chunk;
+        running.errBytes += chunk.length;
+      }
+      return;
+    }
+
     running.scan = (running.scan + chunk).slice(-4096);
 
     if (stream === 'out') {
@@ -328,26 +349,39 @@ export class ShellWorker implements CommandRunner {
 
     const code = Number(match[2]);
     clearTimeout(running.timer);
-    this.running = null;
-    if (running.count) this.completed += 1;
-    this.scheduleIdle();
-    running.resolve({
-      ok: code === 0 && !running.truncated,
-      code,
-      signal: null,
-      stdout: stripMarker(running.out),
-      stderr: running.err,
-      timedOut: false,
-      truncated: running.truncated,
-      durationMs: Date.now() - running.startedAt,
-      runner: 'worker',
-    });
+    running.draining = true;
+
+    const complete = () => {
+      if (running.drainTimer) {
+        clearTimeout(running.drainTimer);
+        running.drainTimer = null;
+      }
+      if (this.running === running) this.running = null;
+      if (running.count) this.completed += 1;
+      this.scheduleIdle();
+      running.resolve({
+        ok: code === 0 && !running.truncated,
+        code,
+        signal: null,
+        stdout: stripMarker(running.out),
+        stderr: running.err,
+        timedOut: false,
+        truncated: running.truncated,
+        durationMs: Date.now() - running.startedAt,
+        runner: 'worker',
+      });
+    };
+
+    const drain = setTimeout(complete, MARKER_DRAIN_MS);
+    drain.unref?.();
+    running.drainTimer = drain;
   }
 
   private finish(code: number | null, error?: string): void {
     const running = this.running;
     if (!running) return;
     clearTimeout(running.timer);
+    if (running.drainTimer) clearTimeout(running.drainTimer);
     this.running = null;
     this.scheduleIdle();
     running.resolve(this.result(running, code, false, error ?? running.err));
