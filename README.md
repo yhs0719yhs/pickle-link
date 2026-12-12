@@ -6,6 +6,8 @@ PickleLink는 내 컴퓨터에서만 열리는 작은 로컬 API를 만들고, C
 > Windows · macOS · Linux 데스크톱 앱 (Electron + React + TypeScript)
 > 4단계 온보딩 · 상주 셸 세션 · 화면 읽기 · 다이나믹 아일랜드 물방울 알림 · GitHub 자동 업데이트
 
+🎬 **[43초 데모 영상 — 설치부터 터널 연결까지](https://github.com/yhs0719yhs/pickle-link/releases/download/v0.2.1/picklelink-demo-v0.2.1.mp4)** (한국어 나레이션·자막)
+
 ---
 
 ## v0.2.1 에서 달라진 것
