@@ -216,7 +216,7 @@ function applyRoots(roots: string[]): void {
 async function addRootsInteractive(): Promise<AppState> {
   const options = {
     title: '피클이 접근할 폴더 선택',
-    properties: ['openDirectory', 'multiSelections', 'createDirectory'] as const,
+    properties: ['openDirectory', 'multiSelections'] as const,
   };
   const result = mainWindow && !mainWindow.isDestroyed()
     ? await dialog.showOpenDialog(mainWindow, options as unknown as Electron.OpenDialogOptions)
@@ -375,6 +375,12 @@ function createWindow(): void {
     },
   });
 
+  // 트레이에서 다시 열었을 때도 대기 중인 승인 요청·로그가 최신 상태로 보이게 한다.
+  mainWindow.on('show', () => {
+    mainWindow?.flashFrame(false);
+    pushState();
+  });
+
   mainWindow.on('close', (event) => {
     if (!quitting) {
       event.preventDefault();
@@ -425,6 +431,8 @@ async function bootstrap(): Promise<void> {
         approvalWaiters.set(request.id, resolve);
         broadcast(IPC.approvalRequest, request);
         pushState();
+        notify('피클이 명령 실행을 요청했습니다', `${request.command.slice(0, 120)}\n앱 창에서 승인하거나 거부하세요.`);
+        mainWindow?.flashFrame(true);
         const timer = setTimeout(() => {
           if (approvalWaiters.delete(request.id)) {
             const idx = pendingApprovals.findIndex((p) => p.id === request.id);

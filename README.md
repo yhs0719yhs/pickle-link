@@ -58,8 +58,8 @@ PickleLink는 "편의를 위해 PC를 열어주는 앱"이 아니라, **열어�
 ## 설치 (Windows)
 
 1. [Releases](https://github.com/yhs0719yhs/pickle-link/releases) 에서 내려받습니다.
-   - `PickleLink-Setup-0.1.0.exe` — 설치판 (시작 메뉴·바탕화면 바로가기)
-   - `PickleLink-Portable-0.1.0.exe` — 설치 없이 실행하는 포터블판
+   - `PickleLink-Setup-<버전>.exe` — 설치판 (시작 메뉴·바탕화면 바로가기)
+   - `PickleLink-Portable-<버전>.exe` — 설치 없이 실행하는 포터블판
 2. 실행하면 창이 뜨고 트레이에 상주합니다.
 3. SmartScreen 경고가 뜨면 "추가 정보 → 실행"을 선택하세요. (코드 서명 인증서가 없는 개인 빌드입니다.)
 
@@ -159,7 +159,7 @@ tests/                  Vitest
 ### 릴리즈
 
 ```bash
-git tag v0.1.0 && git push origin v0.1.0
+git tag v0.1.1 && git push origin v0.1.1
 ```
 
 태그를 푸시하면 GitHub Actions가 `ubuntu-latest`에서 타입체크·테스트·빌드를 검증하고, `windows-latest`에서 NSIS 설치판과 포터블 `.exe`를 만들어 Release에 업로드합니다. Linux AppImage도 함께 시도합니다.
