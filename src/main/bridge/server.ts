@@ -17,6 +17,8 @@ import {
   type CommandRunner,
 } from './exec.js';
 import { ShellWorkerPool } from './shell-worker.js';
+import { InputError, type InputHooks, type KeyboardRequest, type MouseRequest } from '../input/types.js';
+import { describeDisplays } from '../input/geometry.js';
 import type { AllowedRoot, ApprovalRequest, ExecMode, RequestLogEntry, ServerStats } from '../../shared/types.js';
 
 export interface ScreenSourceInfo {
@@ -64,6 +66,10 @@ export interface BridgeServerOptions {
   runner?: CommandRunner;
   screenCaptureEnabled?: boolean;
   screen?: ScreenHooks;
+  /** 원격 마우스·키보드 조작 허용 여부 (기본 꺼짐) */
+  inputControlEnabled?: boolean;
+  /** 실제 입력을 보내는 구현 (Windows) */
+  input?: InputHooks;
   onLog?: (entry: RequestLogEntry) => void;
   onApprovalRequest?: (request: ApprovalRequest) => void;
   requestApproval?: (request: ApprovalRequest) => Promise<boolean>;
@@ -80,6 +86,7 @@ const DEFAULT_READ_BYTES = 2 * 1024 * 1024;
 const DEFAULT_WRITE_BYTES = 8 * 1024 * 1024;
 const DEFAULT_RAW_WRITE_BYTES = 512 * 1024 * 1024;
 const MAX_LIST_ENTRIES = 1_000;
+const MAX_INPUT_BODY_BYTES = 512 * 1024;
 const SEARCH_SKIP_DIRS = new Set(['node_modules', '.git', 'dist', 'build', '.next', '.venv', 'venv', '__pycache__', '.cache']);
 
 const MIME: Record<string, string> = {
@@ -172,10 +179,12 @@ export class BridgeServer {
   private readonly onTokenRotated?: (token: string) => void;
   private readonly onActivityHook?: (activity: { kind: ActivityKind; detail: string }) => void;
   private readonly screenHooks?: ScreenHooks;
+  private readonly inputHooks?: InputHooks;
   private readonly runner: CommandRunner | null;
   private readonly ownsRunner: boolean;
 
   private screenCaptureEnabled: boolean;
+  private inputControlEnabled: boolean;
   private deviceNameValue: string | null = null;
   private server: http.Server | null = null;
   private sockets = new Set<import('node:net').Socket>();
@@ -208,6 +217,8 @@ export class BridgeServer {
     this.onActivityHook = options.onActivity;
     this.screenHooks = options.screen;
     this.screenCaptureEnabled = options.screenCaptureEnabled === true;
+    this.inputHooks = options.input;
+    this.inputControlEnabled = options.inputControlEnabled === true;
     this.publicUrl = options.publicUrl ?? '';
     if (options.runner) {
       this.runner = options.runner;
@@ -266,6 +277,14 @@ export class BridgeServer {
     return this.screenHooks !== undefined;
   }
 
+  get inputControl(): boolean {
+    return this.inputControlEnabled;
+  }
+
+  get inputAvailable(): boolean {
+    return this.inputHooks?.available === true;
+  }
+
   get rootList(): AllowedRoot[] {
     return this.roots.map((p) => ({ id: rootIdFor(p), path: p, label: path.basename(p) || p }));
   }
@@ -288,6 +307,15 @@ export class BridgeServer {
 
   setScreenCaptureEnabled(enabled: boolean): void {
     this.screenCaptureEnabled = enabled;
+  }
+
+  setInputControlEnabled(enabled: boolean): void {
+    this.inputControlEnabled = enabled;
+  }
+
+  /** 원격 조작이 꺼지면 상주 PowerShell 도우미도 내려놓습니다. */
+  dispose(): void {
+    this.inputHooks?.dispose();
   }
 
   private get device(): string {
@@ -385,7 +413,8 @@ export class BridgeServer {
     const roots = this.rootList.map((r, i) => `  ${i + 1}. ${r.path}`).join('\n') || '  (없음)';
     const execLabel = this.execMode === 'off' ? '꺼짐(파일만)' : this.execMode === 'approve' ? '매번 승인' : '허용 폴더 자동 실행';
     const screenLabel = this.screenCaptureEnabled ? (this.screenHooks ? '허용' : '허용(이 환경에서 캡처 불가)') : '꺼짐';
-    return [
+    const inputLabel = this.inputControlEnabled ? (this.inputAvailable ? '허용(마우스·키보드)' : '허용(이 환경에서 조작 불가)') : '꺼짐';
+    const lines = [
       'PickleLink 연결 정보',
       `기기: ${this.device}`,
       `주소(HTTPS): ${base}`,
@@ -393,6 +422,7 @@ export class BridgeServer {
       `허용 폴더:\n${roots}`,
       `명령 실행: ${execLabel}`,
       `화면 읽기: ${screenLabel}`,
+      `화면 조작: ${inputLabel}`,
       '',
       '사용법 (Bearer 인증):',
       `  curl -H "Authorization: Bearer <토큰>" ${base}/api/info`,
@@ -407,10 +437,25 @@ export class BridgeServer {
       '  POST /api/exec                명령 실행 {command, cwd?}',
       '  GET  /api/screen              현재 화면 PNG (화면 읽기 허용 시)',
       '  GET  /api/screen/windows      창 목록',
+      '  POST /api/input/mouse         마우스 조작 (화면 조작 허용 시)',
+      '  POST /api/input/keyboard      키보드 입력 (화면 조작 허용 시)',
       '',
       '명령은 상주 셸 세션에서 실행되어 응답이 빠릅니다.',
       '모든 파일 작업은 허용 폴더 안에서만 동작하고, .ssh·브라우저 비밀번호 같은 민감 경로는 차단됩니다.',
-    ].join('\n');
+    ];
+
+    if (this.inputControlEnabled) {
+      lines.push(
+        '',
+        '화면 조작 예시 — /api/screen PNG 의 (x, y) 픽셀을 그대로 쓰면 됩니다:',
+        `  curl -X POST ${base}/api/input/mouse -H "Authorization: Bearer <토큰>" -H "Content-Type: application/json" \\\n    -d '{"action":"click","x":640,"y":360,"imageWidth":1280,"imageHeight":720}'`,
+        `  curl -X POST ${base}/api/input/keyboard -H "Authorization: Bearer <토큰>" -H "Content-Type: application/json" \\\n    -d '{"action":"hotkey","keys":"ctrl+s"}'`,
+        '  mouse action: move, click, doubleClick, down, up, drag, scroll / button: left, right, middle',
+        '  keyboard action: type {text}, press {keys}, hotkey {keys} — 예: Enter, Tab, ctrl+c, alt+tab, win+r',
+      );
+    }
+
+    return lines.join('\n');
   }
 
   private log(entry: Omit<RequestLogEntry, 'id'>): void {
@@ -452,7 +497,7 @@ export class BridgeServer {
     } catch (error) {
       status = this.errorStatus(error);
       const message = error instanceof Error ? error.message : 'internal error';
-      const code = error instanceof PathGuardError ? error.code : 'internal_error';
+      const code = error instanceof PathGuardError || error instanceof InputError ? error.code : 'internal_error';
       if (!res.writableEnded) sendJson(res, status, { ok: false, error: code, message });
     } finally {
       this.log({
@@ -468,6 +513,22 @@ export class BridgeServer {
   }
 
   private errorStatus(error: unknown): number {
+    if (error instanceof InputError) {
+      switch (error.code) {
+        case 'bad_request':
+        case 'bad_key':
+          return 400;
+        case 'input_disabled':
+          return 403;
+        case 'input_unavailable':
+        case 'no_display':
+          return 503;
+        case 'input_timeout':
+          return 504;
+        default:
+          return 500;
+      }
+    }
     if (error instanceof PathGuardError) {
       switch (error.code) {
         case 'sensitive':
@@ -548,6 +609,12 @@ export class BridgeServer {
         return this.handleScreen(res, url, ctx);
       case 'GET /api/screen/windows':
         return this.handleScreenWindows(res, ctx);
+      case 'POST /api/input/mouse':
+        return this.handleMouseInput(req, res, ctx);
+      case 'POST /api/input/keyboard':
+        return this.handleKeyboardInput(req, res, ctx);
+      case 'GET /api/input/displays':
+        return this.handleInputDisplays(res, ctx);
       default:
         ctx.summary = '지원하지 않는 요청';
         sendJson(res, 404, { ok: false, error: 'not_found', message: `${req.method} ${route} 없음` });
@@ -591,6 +658,8 @@ export class BridgeServer {
       execMode: this.execMode,
       screenCaptureEnabled: this.screenCaptureEnabled,
       screenCaptureAvailable: this.screenAvailable,
+      screenControlEnabled: this.inputControlEnabled,
+      screenControlAvailable: this.inputAvailable,
       persistentShell: this.persistentShell,
       allowedRoots: this.rootList,
       uptimeSeconds: this.uptimeSeconds,
@@ -608,6 +677,9 @@ export class BridgeServer {
         '/api/exec',
         '/api/screen',
         '/api/screen/windows',
+        '/api/input/mouse',
+        '/api/input/keyboard',
+        '/api/input/displays',
       ],
     };
   }
@@ -630,12 +702,25 @@ export class BridgeServer {
         { method: 'POST', path: '/api/exec', desc: 'JSON {command, cwd?, timeoutMs?} — 명령 실행(앱에서 허용한 모드일 때만, 상주 셸 세션)' },
         { method: 'GET', path: '/api/screen?display=&window=&maxWidth=', desc: '화면(또는 지정한 창) PNG 캡처 — 앱에서 화면 읽기를 허용해야 함' },
         { method: 'GET', path: '/api/screen/windows', desc: '캡처 가능한 화면·창 목록' },
+        {
+          method: 'POST',
+          path: '/api/input/mouse',
+          desc:
+            'JSON {action, x, y, imageWidth?, imageHeight?, button?, amount?} — 마우스 조작. action: move|click|doubleClick|down|up|drag|scroll. 화면 조작 허용 필요',
+        },
+        {
+          method: 'POST',
+          path: '/api/input/keyboard',
+          desc: 'JSON {action, text?, keys?} — 키보드 입력. action: type|press|hotkey (예: ctrl+c, alt+tab, win+r, enter)',
+        },
+        { method: 'GET', path: '/api/input/displays', desc: '모니터별 DIP·물리 픽셀 크기와 배율 (좌표 환산용)' },
       ],
       notes: [
         '허용 폴더 밖의 경로, .. 탈출, 심볼릭 링크 탈출은 403으로 거부됩니다.',
         '.ssh, .aws, 브라우저 쿠키/비밀번호, 시스템 폴더 등 민감 경로는 항상 차단됩니다.',
         '화면 읽기가 꺼져 있으면 /api/screen 은 403(screen_disabled)을 돌려줍니다.',
-        '모든 요청은 앱의 실시간 로그에 기록됩니다.',
+        '화면 조작이 꺼져 있으면 /api/input/* 은 403(input_disabled)을 돌려줍니다. Windows에서만 동작합니다.',
+        '모든 요청은 앱의 실시간 로그에 기록됩니다. (키보드로 입력한 내용은 기록하지 않습니다)',
       ],
     };
   }
@@ -1119,6 +1204,110 @@ export class BridgeServer {
       sendJson(res, 500, { ok: false, error: 'capture_failed', message });
       return 500;
     }
+  }
+
+  private inputGuard(res: ServerResponse, ctx: Ctx): number | null {
+    if (!this.inputControlEnabled) {
+      ctx.summary = '화면 조작 차단(꺼짐)';
+      sendJson(res, 403, {
+        ok: false,
+        error: 'input_disabled',
+        message: 'PickleLink에서 화면 조작(원격 마우스·키보드)이 꺼져 있습니다. 앱의 권한 탭에서 켜야 합니다.',
+      });
+      return 403;
+    }
+    if (!this.inputHooks || !this.inputHooks.available) {
+      ctx.summary = '화면 조작 불가(환경)';
+      sendJson(res, 503, {
+        ok: false,
+        error: 'input_unavailable',
+        message: '이 실행 환경에서는 원격 화면 조작을 사용할 수 없습니다. Windows에서만 지원합니다.',
+      });
+      return 503;
+    }
+    return null;
+  }
+
+  private async readJsonObject(req: IncomingMessage): Promise<Record<string, unknown>> {
+    const raw = await readBody(req, MAX_INPUT_BODY_BYTES);
+    if (raw.byteLength === 0) throw new InputError('bad_request', '요청 본문(JSON)이 필요합니다.');
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw.toString('utf8'));
+    } catch {
+      throw new InputError('bad_request', 'JSON 본문을 해석하지 못했습니다.');
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new InputError('bad_request', 'JSON 객체를 보내 주세요.');
+    }
+    return parsed as Record<string, unknown>;
+  }
+
+  private async handleMouseInput(req: IncomingMessage, res: ServerResponse, ctx: Ctx): Promise<number> {
+    const blocked = this.inputGuard(res, ctx);
+    if (blocked !== null) return blocked;
+    const input = this.inputHooks as InputHooks;
+    const body = await this.readJsonObject(req);
+    const action = String(body.action ?? '').trim();
+    const allowed = ['move', 'click', 'doubleClick', 'down', 'up', 'drag', 'scroll'];
+    if (!allowed.includes(action)) {
+      ctx.summary = `화면 조작 거부: 알 수 없는 동작 ${action || '(없음)'}`;
+      throw new InputError('bad_request', `지원하지 않는 마우스 동작입니다: ${action || '(없음)'}. ${allowed.join('|')} 중 하나를 쓰세요.`);
+    }
+    const at = this.describePoint(body);
+    ctx.summary = `화면 조작 · 마우스 ${action}${at}`;
+    this.activity('screen', `마우스 ${action}${at}`);
+    const result = await input.mouse(body as unknown as MouseRequest);
+    ctx.summary = `화면 조작 · 마우스 ${action}${result.x !== undefined && result.y !== undefined ? ` (${result.x}, ${result.y})` : ''}`;
+    sendJson(res, 200, { ...result, action });
+    return 200;
+  }
+
+  private async handleKeyboardInput(req: IncomingMessage, res: ServerResponse, ctx: Ctx): Promise<number> {
+    const blocked = this.inputGuard(res, ctx);
+    if (blocked !== null) return blocked;
+    const input = this.inputHooks as InputHooks;
+    const body = await this.readJsonObject(req);
+    if (typeof body.action !== 'string') throw new InputError('bad_request', 'action(type|press|hotkey)이 필요합니다.');
+    const allowed = ['type', 'press', 'hotkey'];
+    const action = String(body.action).trim();
+    if (!allowed.includes(action)) {
+      ctx.summary = `화면 조작 거부: 알 수 없는 동작 ${action}`;
+      throw new InputError('bad_request', `지원하지 않는 키보드 동작입니다: ${action}. ${allowed.join('|')} 중 하나를 쓰세요.`);
+    }
+    // 입력한 글자·키 내용은 로그에 남기지 않습니다(비밀번호 등).
+    const size = action === 'type' ? `${String(body.text ?? '').length}자` : '키 조합';
+    ctx.summary = `화면 조작 · 키보드 ${action} (${size})`;
+    this.activity('screen', `키보드 ${action}`);
+    const result = await input.keyboard(body as unknown as KeyboardRequest);
+    sendJson(res, 200, { ...result, action });
+    return 200;
+  }
+
+  private async handleInputDisplays(res: ServerResponse, ctx: Ctx): Promise<number> {
+    const blocked = this.inputGuard(res, ctx);
+    if (blocked !== null) return blocked;
+    const input = this.inputHooks as InputHooks;
+    const displays = await input.displays();
+    ctx.summary = `화면 조작 · 모니터 ${displays.length}개`;
+    sendJson(res, 200, {
+      ok: true,
+      count: displays.length,
+      displays: describeDisplays(displays),
+      hint: 'x·y 는 보통 /api/screen 으로 받은 PNG 픽셀을 그대로 쓰고 imageWidth·imageHeight 를 함께 보내면 됩니다.',
+    });
+    return 200;
+  }
+
+  private describePoint(body: Record<string, unknown>): string {
+    const x = typeof body.x === 'number' ? Math.round(body.x) : undefined;
+    const y = typeof body.y === 'number' ? Math.round(body.y) : undefined;
+    if (x !== undefined && y !== undefined) return ` (${x}, ${y})`;
+    if (body.action === 'drag' && body.to && typeof body.to === 'object') {
+      const to = body.to as { x?: unknown; y?: unknown };
+      if (typeof to.x === 'number' && typeof to.y === 'number') return ` → (${Math.round(to.x)}, ${Math.round(to.y)})`;
+    }
+    return '';
   }
 
   private async awaitApproval(command: string, cwd: string): Promise<boolean> {

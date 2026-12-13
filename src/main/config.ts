@@ -13,6 +13,8 @@ export interface StoredConfig {
   tunnelAutoStart?: boolean;
   /** 화면 읽기(/api/screen) 허용 여부 — 기본 꺼짐 */
   screenCaptureEnabled?: boolean;
+  /** 원격 마우스·키보드(/api/input/*) 허용 여부 — 기본 꺼짐 */
+  screenControlEnabled?: boolean;
   /** 4단계 온보딩을 끝까지 봤는지 */
   onboardingCompleted?: boolean;
   /** Windows 시작 시 자동 실행 */
@@ -30,6 +32,7 @@ export function defaultConfig(homeBase: string): StoredConfig {
     execMode: 'off',
     tunnelAutoStart: false,
     screenCaptureEnabled: false,
+    screenControlEnabled: false,
     onboardingCompleted: false,
     autoLaunched: false,
     updateAutoCheck: true,
@@ -57,6 +60,7 @@ export function readConfig(dir: string, homeBase: string): StoredConfig {
       execMode: raw.execMode === 'approve' || raw.execMode === 'auto' ? raw.execMode : 'off',
       port: typeof raw.port === 'number' && raw.port > 0 && raw.port < 65536 ? raw.port : base.port,
       screenCaptureEnabled: bool(raw.screenCaptureEnabled, base.screenCaptureEnabled ?? false),
+      screenControlEnabled: bool(raw.screenControlEnabled, base.screenControlEnabled ?? false),
       onboardingCompleted: bool(raw.onboardingCompleted, base.onboardingCompleted ?? false),
       autoLaunched: bool(raw.autoLaunched, base.autoLaunched ?? false),
       updateAutoCheck: bool(raw.updateAutoCheck, base.updateAutoCheck ?? true),

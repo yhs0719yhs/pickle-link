@@ -666,6 +666,50 @@ export function Dashboard({ state, onToast }: { state: AppState; onToast: (messa
                   </div>
                 </Card>
 
+                <Card
+                  title="화면 조작"
+                  subtitle="피클이 필요할 때 마우스·키보드를 직접 움직여 클릭·입력합니다."
+                  action={
+                    <Badge tone={state.screenControl.enabled ? 'mint' : 'neutral'} dot={state.screenControl.enabled}>
+                      {state.screenControl.enabled ? '허용' : '꺼짐'}
+                    </Badge>
+                  }
+                >
+                  <div className="space-y-3">
+                    <Toggle
+                      checked={state.screenControl.enabled}
+                      disabled={!state.screenControl.available}
+                      onChange={(next) => {
+                        void run(
+                          'input',
+                          () => api.setScreenControl(next),
+                          next ? '화면 조작을 허용했습니다.' : '화면 조작을 껐습니다.',
+                        );
+                      }}
+                      label="화면 조작 허용 (원격 마우스·키보드)"
+                      description="꺼져 있으면 /api/input/* 은 403으로 거부됩니다. 마우스 이동·클릭·드래그·스크롤과 글자 입력·단축키를 허용합니다."
+                    />
+                    {state.screenControl.note && (
+                      <p className="text-[10.5px] leading-relaxed text-slate-500">{state.screenControl.note}</p>
+                    )}
+                    {state.screenControl.enabled && (
+                      <div className="rounded-xl border border-white/[0.06] bg-ink-900/60 p-3">
+                        <p className="mb-1.5 text-[10.5px] font-semibold uppercase tracking-wider text-slate-500">
+                          피클이 쓰는 API
+                        </p>
+                        <ul className="space-y-1 font-mono text-[10.5px] text-slate-300">
+                          <li>POST /api/input/mouse — move · click · doubleClick · drag · scroll</li>
+                          <li>POST /api/input/keyboard — type · press · hotkey (예: ctrl+s, alt+tab)</li>
+                          <li>GET /api/input/displays — 모니터 배율·픽셀 크기</li>
+                        </ul>
+                        <p className="mt-2 text-[10.5px] leading-relaxed text-slate-500">
+                          /api/screen 으로 받은 PNG의 (x, y) 픽셀을 imageWidth·imageHeight와 함께 보내면 해상도·배율이 달라도 정확한 위치를 클릭합니다. 입력한 글자 내용은 로그에 남기지 않습니다.
+                        </p>
+                      </div>
+                    )}
+                  </div>
+                </Card>
+
                 <SecurityPanel />
               </div>
             </div>
@@ -758,6 +802,15 @@ export function Dashboard({ state, onToast }: { state: AppState; onToast: (messa
                     label="Windows 시작 시 자동 실행"
                     description="로그인하면 트레이에서 조용히 시작하고 창은 열지 않습니다."
                   />
+                  {state.autoLaunchError ? (
+                    <p className="rounded-lg border border-rose-500/30 bg-rose-500/[0.07] px-2.5 py-1.5 text-[10.5px] leading-relaxed text-rose-200">
+                      {state.autoLaunchError}
+                    </p>
+                  ) : (
+                    <p className="break-all px-1 font-mono text-[10.5px] leading-relaxed text-slate-500">
+                      {state.autoLaunchDetail ?? '등록되지 않음'}
+                    </p>
+                  )}
                   <div className="flex items-center gap-2 rounded-xl border border-white/[0.06] bg-ink-900/60 px-3 py-2.5">
                     <span className="min-w-0 flex-1 text-[11px] text-slate-400">기기 이름</span>
                     <input

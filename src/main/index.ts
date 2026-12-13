@@ -1,4 +1,4 @@
-import { app, BrowserWindow, Tray, Menu, ipcMain, dialog, clipboard, nativeImage, safeStorage, shell } from 'electron';
+import { app, BrowserWindow, Tray, Menu, ipcMain, dialog, clipboard, nativeImage, safeStorage, shell, screen } from 'electron';
 import path from 'node:path';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -11,6 +11,10 @@ import { TRAY_ICON_DATA_URL } from './tray-icon.js';
 import { createScreenHooks, previewScreen } from './capture.js';
 import { DropletOverlay } from './overlay.js';
 import { UpdateController } from './updater.js';
+import { shouldStartHidden } from './launch.js';
+import { resolveLaunchTarget, runReg, WindowsLoginItem, type LoginItemStatus } from './autolaunch.js';
+import { createInputHooks } from './input/index.js';
+import type { DisplayGeometry } from './input/types.js';
 import {
   IPC,
   type AppState,
@@ -19,6 +23,7 @@ import {
   type OverlayPayload,
   type RequestLogEntry,
   type ScreenPreview,
+  type ToggleResult,
   type TunnelState,
   type UpdateState,
 } from '../shared/types.js';
@@ -26,6 +31,8 @@ import {
 const APP_VERSION = app.getVersion();
 const DEV_URL = process.env.VITE_DEV_SERVER_URL;
 const LOG_LIMIT = 200;
+/** 렌더러가 준비되지 않아도 이 시간이 지나면 창을 띄웁니다(흰 창에 갇히지 않게). */
+const WINDOW_REVEAL_FALLBACK_MS = 2_500;
 
 let mainWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
@@ -34,6 +41,9 @@ let updater: UpdateController | null = null;
 let quitting = false;
 let dataDir = '';
 let config: StoredConfig;
+let ipcRegistered = false;
+/** 앱이 준비되기 전에 "창을 열어 달라"는 요청(두 번째 실행·업데이트 후 재실행)이 왔는지 */
+let pendingShow = false;
 
 const tunnel = new QuickTunnel();
 const logs: RequestLogEntry[] = [];
@@ -48,6 +58,9 @@ let tunnelState: TunnelState = {
 let updateState: UpdateState = { status: 'idle', currentVersion: APP_VERSION };
 let bridge: BridgeServer;
 const screenHooks = createScreenHooks();
+let inputHooks: ReturnType<typeof createInputHooks> | null = null;
+let loginItem: WindowsLoginItem | null = null;
+let autoLaunchInfo: LoginItemStatus = { enabled: false, detail: '확인 전' };
 
 function broadcast(channel: string, payload: unknown): void {
   if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(channel, payload);
@@ -86,6 +99,20 @@ function persistToken(token: string): void {
   saveConfig();
 }
 
+function displayGeometries(): DisplayGeometry[] {
+  const primary = screen.getPrimaryDisplay();
+  return screen.getAllDisplays().map((display) => ({
+    id: String(display.id),
+    label: display.label || undefined,
+    x: display.bounds.x,
+    y: display.bounds.y,
+    width: display.bounds.width,
+    height: display.bounds.height,
+    scaleFactor: display.scaleFactor,
+    primary: display.id === primary.id,
+  }));
+}
+
 function buildState(): AppState {
   return {
     deviceName: config.deviceName || os.hostname(),
@@ -113,8 +140,19 @@ function buildState(): AppState {
       available: bridge?.screenAvailable ?? true,
       note: process.platform === 'darwin' ? 'macOS는 시스템 설정에서 화면 기록 권한이 필요합니다.' : undefined,
     },
+    screenControl: {
+      enabled: config.screenControlEnabled === true,
+      available: inputHooks?.available ?? process.platform === 'win32',
+      endpoints: ['POST /api/input/mouse', 'POST /api/input/keyboard', 'GET /api/input/displays'],
+      note:
+        process.platform === 'win32'
+          ? '커서 이동·클릭·드래그·스크롤과 글자 입력·단축키를 허용합니다. 입력한 내용은 로그에 남기지 않습니다.'
+          : '원격 마우스·키보드 조작은 Windows에서만 동작합니다.',
+    },
     onboardingCompleted: config.onboardingCompleted === true,
-    autoLaunch: autoLaunchEnabled(),
+    autoLaunch: autoLaunchInfo.enabled,
+    autoLaunchDetail: autoLaunchInfo.detail,
+    autoLaunchError: autoLaunchInfo.error,
     update: updateState,
   };
 }
@@ -135,25 +173,78 @@ function setTunnelState(patch: Partial<TunnelState>): void {
   pushState();
 }
 
-function autoLaunchEnabled(): boolean {
-  try {
-    return app.getLoginItemSettings().openAtLogin === true;
-  } catch {
-    return config?.autoLaunched === true;
+/** 실제 로그인 항목(레지스트리)을 다시 읽어 상태를 갱신합니다. */
+async function refreshAutoLaunch(): Promise<LoginItemStatus> {
+  if (loginItem) {
+    autoLaunchInfo = await loginItem.status();
+    return autoLaunchInfo;
   }
+  try {
+    autoLaunchInfo = {
+      enabled: app.getLoginItemSettings().openAtLogin === true,
+      detail: app.getPath('exe'),
+    };
+  } catch (error) {
+    autoLaunchInfo = { enabled: false, detail: '상태를 확인하지 못했습니다', error: error instanceof Error ? error.message : String(error) };
+  }
+  return autoLaunchInfo;
 }
 
-function applyAutoLaunch(enabled: boolean): void {
-  config.autoLaunched = enabled;
-  saveConfig();
+/**
+ * Windows 시작 시 자동 실행을 켜고 끕니다.
+ *
+ * - 포터블 빌드는 실제 배포된 .exe 경로(PORTABLE_EXECUTABLE_FILE)를 등록합니다.
+ * - 레지스트리에 직접 쓴 뒤 다시 읽어 실제 반영 여부를 확인하고, 실패하면 사유를 돌려줍니다.
+ */
+async function applyAutoLaunch(enabled: boolean): Promise<ToggleResult> {
   try {
-    app.setLoginItemSettings({
-      openAtLogin: enabled,
-      openAsHidden: true,
-      args: ['--hidden'],
-    });
+    if (loginItem) {
+      const status = enabled ? await loginItem.enable() : await loginItem.disable();
+      autoLaunchInfo = status;
+      // Electron 쪽 등록도 같은 실행 파일로 맞춰 둡니다(다른 도구가 읽는 값).
+      try {
+        if (process.platform === 'win32') {
+          app.setLoginItemSettings({ openAtLogin: enabled, path: loginItem.executable, args: ['--hidden'] });
+        } else {
+          app.setLoginItemSettings({ openAtLogin: enabled, openAsHidden: enabled });
+        }
+      } catch (error) {
+        console.error('setLoginItemSettings failed', error);
+      }
+      config.autoLaunched = status.enabled;
+      saveConfig();
+      pushState();
+      const ok = status.enabled === enabled;
+      return {
+        ok,
+        enabled: status.enabled,
+        message: ok
+          ? enabled
+            ? 'Windows 시작 시 자동 실행을 켰습니다. 다음 로그인부터 트레이에서 조용히 시작합니다.'
+            : 'Windows 시작 시 자동 실행을 껐습니다.'
+          : enabled
+            ? '자동 실행을 켜지 못했습니다.'
+            : '자동 실행을 끄지 못했습니다.',
+        detail: status.error ? `${status.detail} — ${status.error}` : status.detail,
+      };
+    }
+
+    app.setLoginItemSettings({ openAtLogin: enabled, openAsHidden: enabled });
+    const state = await refreshAutoLaunch();
+    pushState();
+    const ok = state.enabled === enabled;
+    return {
+      ok,
+      enabled: state.enabled,
+      message: ok ? (enabled ? '로그인 시 자동 실행을 켰습니다.' : '자동 실행을 껐습니다.') : '자동 실행 설정을 반영하지 못했습니다.',
+      detail: state.error ? `${state.detail} — ${state.error}` : state.detail,
+    };
   } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
     console.error('auto launch failed', error);
+    await refreshAutoLaunch();
+    pushState();
+    return { ok: false, enabled: autoLaunchInfo.enabled, message: '자동 실행 설정에 실패했습니다.', detail: message };
   }
 }
 
@@ -308,7 +399,19 @@ function setScreenCapture(enabled: boolean): AppState {
   return buildState();
 }
 
+function setScreenControl(enabled: boolean): AppState {
+  config.screenControlEnabled = enabled;
+  bridge.setInputControlEnabled(enabled);
+  if (!enabled) inputHooks?.dispose();
+  saveConfig();
+  pushState();
+  return buildState();
+}
+
 function registerIpc(): void {
+  if (ipcRegistered) return;
+  ipcRegistered = true;
+
   ipcMain.handle(IPC.stateGet, () => buildState());
 
   ipcMain.handle(IPC.rootsAdd, async () => addRootsInteractive());
@@ -352,11 +455,9 @@ function registerIpc(): void {
 
   ipcMain.handle(IPC.screenPreview, async (): Promise<ScreenPreview> => previewScreen(screenHooks, 640));
 
-  ipcMain.handle(IPC.autoLaunchToggle, (_e, enabled: boolean) => {
-    applyAutoLaunch(enabled === true);
-    pushState();
-    return buildState();
-  });
+  ipcMain.handle(IPC.screenControlToggle, (_e, enabled: boolean) => setScreenControl(enabled === true));
+
+  ipcMain.handle(IPC.autoLaunchToggle, (_e, enabled: boolean): Promise<ToggleResult> => applyAutoLaunch(enabled === true));
 
   ipcMain.handle(IPC.onboardingComplete, (_e, completed: boolean) => {
     config.onboardingCompleted = completed !== false;
@@ -445,6 +546,14 @@ function rebuildTrayMenu(): void {
         label: config.screenCaptureEnabled ? '화면 읽기 끄기' : '화면 읽기 켜기',
         click: () => setScreenCapture(config.screenCaptureEnabled !== true),
       },
+      {
+        label: config.screenControlEnabled ? '화면 조작 끄기' : '화면 조작 켜기',
+        click: () => setScreenControl(config.screenControlEnabled !== true),
+      },
+      {
+        label: autoLaunchInfo.enabled ? 'Windows 시작 시 자동 실행 끄기' : 'Windows 시작 시 자동 실행 켜기',
+        click: () => void applyAutoLaunch(!autoLaunchInfo.enabled),
+      },
       { label: '긴급 차단 (터널 끄기 + 토큰 폐기)', click: () => void killSwitch() },
       { type: 'separator' },
       {
@@ -460,29 +569,78 @@ function rebuildTrayMenu(): void {
 }
 
 function createTray(): void {
+  if (tray) return;
   const icon = nativeImage.createFromDataURL(TRAY_ICON_DATA_URL);
   tray = new Tray(icon.resize({ width: 16, height: 16 }));
   tray.on('click', () => showWindow());
   rebuildTrayMenu();
 }
 
-function showWindow(): void {
-  if (!mainWindow || mainWindow.isDestroyed()) {
-    createWindow(true);
-    return;
+/**
+ * 창을 화면 앞으로 가져옵니다.
+ *
+ * 설치 직후(NSIS runAfterFinish)나 업데이트 후 재실행에서는 창이 다른 창 뒤에
+ * 가려지거나 포커스를 받지 못하는 경우가 있어, 잠깐 alwaysOnTop 으로 올린 뒤
+ * 되돌리는 방식으로 확실히 보이게 합니다.
+ */
+function revealWindow(): void {
+  const win = mainWindow;
+  if (!win || win.isDestroyed()) return;
+  if (win.isMinimized()) win.restore();
+  if (!win.isVisible()) win.show();
+  if (process.platform === 'win32') {
+    try {
+      win.setAlwaysOnTop(true);
+      win.moveTop();
+    } catch {
+      /* 창이 막 닫힌 경우 무시 */
+    }
+    win.focus();
+    const timer = setTimeout(() => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        try {
+          mainWindow.setAlwaysOnTop(false);
+        } catch {
+          /* ignore */
+        }
+      }
+    }, 700);
+    timer.unref?.();
+  } else {
+    win.focus();
   }
-  if (mainWindow.isMinimized()) mainWindow.restore();
-  mainWindow.show();
-  mainWindow.focus();
+  try {
+    app.focus({ steal: true });
+  } catch {
+    /* macOS 전용 옵션 */
+  }
 }
 
-function createWindow(show = true): void {
-  mainWindow = new BrowserWindow({
+function showWindow(): void {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    if (!app.isReady()) {
+      pendingShow = true;
+      return;
+    }
+    createWindow({ show: true });
+    return;
+  }
+  revealWindow();
+}
+
+function createWindow(options: { show?: boolean } = {}): void {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    if (options.show !== false) revealWindow();
+    return;
+  }
+  const showOnReady = options.show !== false;
+  const win = new BrowserWindow({
     width: 1180,
     height: 840,
     minWidth: 900,
     minHeight: 660,
-    show,
+    show: false,
+    center: true,
     backgroundColor: '#08090d',
     title: 'PickleLink',
     icon: nativeImage.createFromDataURL(TRAY_ICON_DATA_URL),
@@ -495,42 +653,88 @@ function createWindow(show = true): void {
       spellcheck: false,
     },
   });
+  mainWindow = win;
+
+  const reveal = () => {
+    if (!showOnReady) return;
+    if (win.isDestroyed()) return;
+    revealWindow();
+  };
+
+  // ready-to-show 로 띄워 흰 화면 깜빡임을 없애되, 렌더러가 늦거나 실패해도
+  // 창이 영영 안 뜨는 일이 없게 시간 제한을 둡니다.
+  win.once('ready-to-show', reveal);
+  if (showOnReady) {
+    const fallback = setTimeout(reveal, WINDOW_REVEAL_FALLBACK_MS);
+    fallback.unref?.();
+    win.once('closed', () => clearTimeout(fallback));
+    win.webContents.on('did-fail-load', (_event, code, description, url) => {
+      console.error('renderer load failed', code, description, url);
+      reveal();
+    });
+  }
 
   // 트레이에서 다시 열었을 때도 대기 중인 승인 요청·로그가 최신 상태로 보이게 한다.
-  mainWindow.on('show', () => {
-    mainWindow?.flashFrame(false);
+  win.on('show', () => {
+    win.flashFrame(false);
     pushState();
   });
 
-  mainWindow.on('close', (event) => {
+  win.on('close', (event) => {
     if (!quitting) {
       event.preventDefault();
-      mainWindow?.hide();
+      win.hide();
       notify('PickleLink는 계속 실행 중', '트레이 아이콘을 눌러 다시 열 수 있습니다.');
     }
   });
 
-  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+  win.on('closed', () => {
+    if (mainWindow === win) mainWindow = null;
+  });
+
+  win.webContents.setWindowOpenHandler(({ url }) => {
     if (/^https:\/\//i.test(url)) void shell.openExternal(url);
     return { action: 'deny' };
   });
 
   if (DEV_URL) {
-    void mainWindow.loadURL(DEV_URL);
+    void win.loadURL(DEV_URL);
   } else {
-    void mainWindow.loadFile(path.join(__dirname, '../renderer/index.html'));
+    void win.loadFile(path.join(__dirname, '../renderer/index.html'));
+  }
+}
+
+/** 부트스트랩이 어중간하게 실패해도 최소한 창은 뜨게 합니다. */
+function ensureWindow(): void {
+  if (!app.isReady()) return;
+  if (!config) return;
+  try {
+    registerIpc();
+  } catch (error) {
+    console.error('ipc register failed', error);
+  }
+  try {
+    createTray();
+  } catch (error) {
+    console.error('tray create failed', error);
+  }
+  try {
+    createWindow({ show: true });
+  } catch (error) {
+    console.error('window create failed', error);
   }
 }
 
 async function bootstrap(): Promise<void> {
-  dataDir = app.getPath('userData');
-  fs.mkdirSync(dataDir, { recursive: true });
-  config = readConfig(dataDir, app.getPath('home'));
+  loginItem =
+    process.platform === 'win32'
+      ? new WindowsLoginItem(resolveLaunchTarget({ platform: process.platform, execPath: process.execPath }), runReg)
+      : null;
 
-  if (!config.deviceName) {
-    const host = os.hostname();
-    config.deviceName = host.replace(/\.local$/i, '');
-  }
+  inputHooks = createInputHooks({
+    displays: async () => displayGeometries(),
+    logger: (line) => console.log(line),
+  });
 
   const storedToken = decryptToken(config.tokenSealed);
   const reuse = storedToken && config.tokenHash === hashToken(storedToken) ? storedToken : undefined;
@@ -547,6 +751,8 @@ async function bootstrap(): Promise<void> {
     token: reuse,
     screenCaptureEnabled: config.screenCaptureEnabled === true,
     screen: screenHooks,
+    inputControlEnabled: config.screenControlEnabled === true,
+    input: inputHooks,
     onLog: logEntry,
     onActivity: (activity) => droplet({ title: '백그라운드 작업 시작', detail: activity.detail, kind: activity.kind }),
     requestApproval: (request) => {
@@ -570,73 +776,129 @@ async function bootstrap(): Promise<void> {
     },
   });
 
+  registerIpc();
+
+  // 창과 트레이는 로컬 서버보다 먼저 띄웁니다. 서버 초기화가 실패해도
+  // 사용자가 설정 화면을 볼 수 있어야 합니다(설치 직후 창이 안 뜨던 문제).
+  const startHidden = shouldStartHidden(process.argv, config.onboardingCompleted === true);
+  createTray();
+  createWindow({ show: !startHidden });
+
   try {
     await bridge.start();
+    if (!reuse) {
+      persistToken(bridge.currentToken);
+    } else {
+      config.tokenHash = hashToken(reuse);
+    }
+    config.port = bridge.port;
+    saveConfig();
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
+    console.error('bridge start failed', error);
+    if (startHidden) revealWindow();
     dialog.showErrorBox('로컬 서버 시작 실패', `PickleLink가 로컬 서버를 열지 못했습니다.\n${message}`);
   }
 
-  if (!reuse) {
-    persistToken(bridge.currentToken);
-  } else {
-    config.tokenHash = hashToken(reuse);
+  try {
+    overlay = new DropletOverlay({
+      preloadPath: path.join(__dirname, '../preload/overlay.js'),
+      devUrl: DEV_URL,
+    });
+    overlay.create();
+  } catch (error) {
+    console.error('overlay create failed', error);
   }
-  config.port = bridge.port;
-  saveConfig();
 
-  registerIpc();
+  try {
+    updater = new UpdateController(
+      (state) => {
+        updateState = state;
+        broadcast(IPC.updateState, state);
+        broadcast(IPC.stateUpdate, buildState());
+      },
+      { autoCheck: config.updateAutoCheck !== false },
+    );
+    updater.init();
+    updateState = updater.snapshot;
+  } catch (error) {
+    console.error('updater init failed', error);
+  }
 
-  overlay = new DropletOverlay({
-    preloadPath: path.join(__dirname, '../preload/overlay.js'),
-    devUrl: DEV_URL,
-  });
-  overlay.create();
+  try {
+    await refreshAutoLaunch();
+  } catch (error) {
+    console.error('auto launch status failed', error);
+  }
 
-  updater = new UpdateController(
-    (state) => {
-      updateState = state;
-      broadcast(IPC.updateState, state);
-      broadcast(IPC.stateUpdate, buildState());
-    },
-    { autoCheck: config.updateAutoCheck !== false },
-  );
-  updater.init();
-  updateState = updater.snapshot;
+  pushState();
 
-  const launchedHidden = process.argv.includes('--hidden') && config.onboardingCompleted === true;
-  createWindow(!launchedHidden);
-  createTray();
+  if (pendingShow) {
+    pendingShow = false;
+    showWindow();
+  }
 
   if (config.tunnelAutoStart) {
     void startTunnel();
   }
 }
 
-const gotLock = app.requestSingleInstanceLock();
-if (!gotLock) {
-  app.quit();
-} else {
+/**
+ * 이미 실행 중인 인스턴스(트레이 상주·업데이트 직후의 이전 프로세스)가 있으면
+ * 잠금을 바로 포기하지 않고 잠깐 기다립니다. 설치/업데이트 후 새 프로세스가
+ * "잠금 없음"으로 조용히 종료되어 창이 안 뜨던 문제를 막습니다.
+ */
+async function acquireSingleInstanceLock(): Promise<boolean> {
+  for (let attempt = 0; attempt < 10; attempt += 1) {
+    if (app.requestSingleInstanceLock()) return true;
+    await new Promise((resolve) => setTimeout(resolve, 150));
+  }
+  return false;
+}
+
+async function main(): Promise<void> {
+  if (!(await acquireSingleInstanceLock())) {
+    app.quit();
+    return;
+  }
+
   app.on('second-instance', () => showWindow());
 
-  app.whenReady().then(async () => {
-    Menu.setApplicationMenu(null);
+  await app.whenReady();
+  Menu.setApplicationMenu(null);
+
+  // 설정 파일은 창을 띄우기 전에 반드시 읽어 둡니다(이후 단계가 실패해도 상태를 그릴 수 있게).
+  dataDir = app.getPath('userData');
+  fs.mkdirSync(dataDir, { recursive: true });
+  config = readConfig(dataDir, app.getPath('home'));
+  if (!config.deviceName) {
+    config.deviceName = os.hostname().replace(/\.local$/i, '');
+  }
+
+  try {
     await bootstrap();
-    app.on('activate', () => showWindow());
-  });
+  } catch (error) {
+    console.error('bootstrap failed', error);
+    ensureWindow();
+  }
 
-  app.on('before-quit', () => {
-    quitting = true;
-  });
-
-  app.on('window-all-closed', () => {
-    // 트레이에 상주하므로 창을 닫아도 종료하지 않는다 (macOS 트레이 미지원 시만 종료).
-    if (process.platform === 'darwin' && tray === null) app.quit();
-  });
-
-  app.on('will-quit', () => {
-    void tunnel.stop();
-    void bridge?.stop();
-    overlay?.destroy();
-  });
+  app.on('activate', () => showWindow());
 }
+
+void main();
+
+app.on('before-quit', () => {
+  quitting = true;
+});
+
+app.on('window-all-closed', () => {
+  // 트레이에 상주하므로 창을 닫아도 종료하지 않는다 (macOS 트레이 미지원 시만 종료).
+  if (process.platform === 'darwin' && tray === null) app.quit();
+});
+
+app.on('will-quit', () => {
+  void tunnel.stop();
+  void bridge?.stop();
+  inputHooks?.dispose();
+  overlay?.destroy();
+});

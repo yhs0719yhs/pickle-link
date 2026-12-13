@@ -6,6 +6,7 @@ import {
   type RequestLogEntry,
   type ApprovalRequest,
   type ScreenPreview,
+  type ToggleResult,
   type UpdateState,
 } from '../shared/types.js';
 
@@ -25,8 +26,9 @@ const api = {
   openExternal: (url: string): Promise<boolean> => ipcRenderer.invoke(IPC.openExternal, url),
   respondApproval: (id: string, approved: boolean): Promise<boolean> => ipcRenderer.invoke(IPC.approvalRespond, id, approved),
   setScreenCapture: (enabled: boolean): Promise<AppState> => ipcRenderer.invoke(IPC.screenToggle, enabled),
+  setScreenControl: (enabled: boolean): Promise<AppState> => ipcRenderer.invoke(IPC.screenControlToggle, enabled),
   previewScreen: (): Promise<ScreenPreview> => ipcRenderer.invoke(IPC.screenPreview),
-  setAutoLaunch: (enabled: boolean): Promise<AppState> => ipcRenderer.invoke(IPC.autoLaunchToggle, enabled),
+  setAutoLaunch: (enabled: boolean): Promise<ToggleResult> => ipcRenderer.invoke(IPC.autoLaunchToggle, enabled),
   completeOnboarding: (completed = true): Promise<AppState> => ipcRenderer.invoke(IPC.onboardingComplete, completed),
   restartOnboarding: (): Promise<AppState> => ipcRenderer.invoke(IPC.onboardingRestart),
   checkUpdate: (): Promise<UpdateState> => ipcRenderer.invoke(IPC.updateCheck),

@@ -4,7 +4,7 @@ import type { AppState, ApprovalRequest, RequestLogEntry, UpdateState } from '..
 function createMockState(): AppState {
   return {
     deviceName: 'DESKTOP-DEMO',
-    version: '0.2.1',
+    version: '0.2.2',
     platform: 'win32',
     server: {
       running: true,
@@ -64,9 +64,16 @@ function createMockState(): AppState {
     dataDir: 'C:\\Users\\me\\AppData\\Roaming\\PickleLink',
     stats: { total: 3, denied: 1, lastMs: 21, avgMs: 12 },
     screenCapture: { enabled: false, available: true },
+    screenControl: {
+      enabled: false,
+      available: true,
+      endpoints: ['POST /api/input/mouse', 'POST /api/input/keyboard', 'GET /api/input/displays'],
+      note: '커서 이동·클릭·드래그·스크롤과 글자 입력·단축키를 허용합니다. 입력한 내용은 로그에 남기지 않습니다.',
+    },
     onboardingCompleted: false,
     autoLaunch: false,
-    update: { status: 'idle', currentVersion: '0.2.1' },
+    autoLaunchDetail: '등록되지 않음',
+    update: { status: 'idle', currentVersion: '0.2.2' },
   };
 }
 
@@ -90,8 +97,9 @@ function createMockApi(): PickleLinkApi {
     openExternal: async () => true,
     respondApproval: async () => true,
     setScreenCapture: async (enabled) => ({ ...state, screenCapture: { ...state.screenCapture, enabled } }),
+    setScreenControl: async (enabled) => ({ ...state, screenControl: { ...state.screenControl, enabled } }),
     previewScreen: async () => ({ ok: false, width: 0, height: 0, error: '미리보기는 앱에서만 동작합니다.' }),
-    setAutoLaunch: async (enabled) => ({ ...state, autoLaunch: enabled }),
+    setAutoLaunch: async (enabled) => ({ ok: true, enabled, message: enabled ? '자동 실행을 켰습니다.' : '자동 실행을 껐습니다.' }),
     completeOnboarding: async () => ({ ...state, onboardingCompleted: true }),
     restartOnboarding: async () => ({ ...state, onboardingCompleted: false }),
     checkUpdate: async (): Promise<UpdateState> => ({ status: 'not-available', currentVersion: '0.2.1', checkedAt: Date.now() }),
@@ -120,6 +128,7 @@ export function connectionPrompt(state: AppState): string {
   const base = state.tunnel.status === 'running' && state.tunnel.url ? state.tunnel.url : state.server.localUrl;
   const execLabel = EXEC_OPTIONS.find((o) => o.mode === state.execMode)?.title ?? state.execMode;
   const screenLabel = state.screenCapture.enabled ? '허용 (/api/screen)' : '꺼짐';
+  const controlLabel = state.screenControl.enabled ? '허용 (/api/input/mouse, /api/input/keyboard)' : '꺼짐';
   const roots = state.roots.map((r, i) => `  ${i + 1}. ${r.path}`).join('\n') || '  (없음)';
   return [
     'PickleLink 연결 정보',
@@ -129,11 +138,17 @@ export function connectionPrompt(state: AppState): string {
     `허용 폴더:\n${roots}`,
     `명령 실행: ${execLabel}`,
     `화면 읽기: ${screenLabel}`,
+    `화면 조작: ${controlLabel}`,
     '',
     '사용법 (Bearer 인증):',
     `  curl -H "Authorization: Bearer <토큰>" ${base}/api/info`,
     '  GET  /health · /api/info · /api/files/list·read·read-raw·search',
     '  POST /api/files/write · /api/files/write-raw · /api/exec',
     '  GET  /api/screen · /api/screen/windows',
+    '  POST /api/input/mouse          마우스 {action, x, y, imageWidth?, imageHeight?, button?}',
+    '        action: move · click · doubleClick · down · up · drag · scroll',
+    '  POST /api/input/keyboard       키보드 {action, text? | keys?} — type · press · hotkey (예: ctrl+s)',
+    '',
+    '화면 조작은 /api/screen 으로 받은 PNG 의 (x, y) 픽셀을 그대로 보내면 됩니다.',
   ].join('\n');
 }

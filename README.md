@@ -4,9 +4,19 @@
 PickleLink는 내 컴퓨터에서만 열리는 작은 로컬 API를 만들고, Cloudflare Tunnel로 그 API를 HTTPS 주소로 노출합니다. 피클은 토큰 하나로 그 주소에 접근해 **허용한 폴더의 파일을 읽고 쓰고, 필요하면 명령을 실행하고, 화면을 볼 수 있습니다**.
 
 > Windows · macOS · Linux 데스크톱 앱 (Electron + React + TypeScript)
-> 4단계 온보딩 · 상주 셸 세션 · 화면 읽기 · 다이나믹 아일랜드 물방울 알림 · GitHub 자동 업데이트
+> 4단계 온보딩 · 상주 셸 세션 · 화면 읽기 · **화면 조작(마우스·키보드)** · 다이나믹 아일랜드 물방울 알림 · GitHub 자동 업데이트
 
 🎬 **[43초 데모 영상 — 설치부터 터널 연결까지](https://github.com/yhs0719yhs/pickle-link/releases/download/v0.2.1/picklelink-demo-v0.2.1.mp4)** (한국어 나레이션·자막)
+
+---
+
+## v0.2.2 에서 달라진 것
+
+| 항목 | 내용 |
+| --- | --- |
+| **설치 직후 설정 창이 안 뜨던 문제** | 창을 로컬 서버 초기화보다 먼저 띄우고, `ready-to-show` 에서 앞으로 올립니다(가려짐·포커스 미획득 방지). 서버·오버레이 초기화가 실패해도 설정 화면은 그대로 뜹니다. 업데이트 직후 이전 프로세스가 아직 살아 있을 때 새 프로세스가 조용히 종료되던 문제도 단일 인스턴스 잠금 재시도로 막았습니다. |
+| **Windows 시작 시 자동 실행** | 실제 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 값을 직접 쓰고 **다시 읽어 확인**합니다. 테스트 결과를 UI 에 주소까지 그대로 보여주고, 실패 사유도 표시합니다. 포터블판은 매번 바뀌는 임시 경로 대신 배포된 `.exe`(`PORTABLE_EXECUTABLE_FILE`)를 등록합니다. |
+| **화면 조작 (원격 마우스·키보드)** | `/api/input/mouse`, `/api/input/keyboard` 추가. 이동·클릭·더블클릭·드래그·스크롤, 글자 입력(한글 포함)·단축키(`ctrl+c`, `alt+tab`, `win+r`). PNG 픽셀 좌표를 물리 화면 픽셀로 환산해 해상도·배율이 달라도 클릭이 어긋나지 않습니다. 외부 프로그램 없이 Windows 내장 PowerShell + `SendInput` 만 씁니다. **기본 꺼짐**이고 권한 탭에서 켜야 동작합니다. |
 
 ---
 
@@ -57,14 +67,15 @@ PickleLink는 그 사이를 잇는 **다리**입니다.
 
 | 기능 | 설명 |
 | --- | --- |
-| 로컬 브리지 API | `/health`, `/api/info`, `/api/files/list·read·read-raw·write·write-raw·search`, `/api/exec`, `/api/screen`, `/api/screen/windows` |
+| 로컬 브리지 API | `/health`, `/api/info`, `/api/files/list·read·read-raw·write·write-raw·search`, `/api/exec`, `/api/screen`, `/api/screen/windows`, `/api/input/mouse·keyboard·displays` |
 | 상주 셸 워커 | 명령을 상주 세션에서 실행(기본). `persistentShell` 을 끄면 예전처럼 매번 새 프로세스 |
 | Cloudflare Quick Tunnel | cloudflared 자동 탐색, 없으면 앱에서 **원클릭 다운로드**, `auto` 기본(HTTP2/QUIC) · 실패 시 자동 폴백, 시작/중지 |
 | 화면 읽기 | `desktopCapturer` 로 모니터/창을 PNG 캡처. **기본 꺼짐**, 403 응답으로 차단 |
+| 화면 조작 | 원격 마우스·키보드(`SendInput`) — 이동·클릭·드래그·스크롤·글자 입력·단축키. **기본 꺼짐**(Windows 전용), 입력 내용은 로그에 남기지 않음 |
 | 4단계 온보딩 | 환영 → 설치·권한(폴더·명령 모드·화면 읽기) → 연결 전달(터널 자동 시작·HTTPS 주소·프롬프트 복사) → 대시보드 |
 | 물방울 알림 | 작업 시작 시 모니터 상단 중앙에 투명·alwaysOnTop·click-through 알약이 내려왔다 올라감 |
-| 시스템 트레이 | 창을 닫아도 상주. 열기 / 연결 정보 복사 / 터널 시작·중지 / 화면 읽기 토글 / 긴급 차단 / 완전 종료 |
-| 시작 시 자동 실행 | `app.setLoginItemSettings` — 로그인하면 트레이에서 조용히 시작(`--hidden`) |
+| 시스템 트레이 | 창을 닫아도 상주. 열기 / 연결 정보 복사 / 터널 시작·중지 / 화면 읽기·조작 토글 / 자동 실행 / 긴급 차단 / 완전 종료 |
+| 시작 시 자동 실행 | Windows `HKCU\...\Run` 등록(`"…\PickleLink.exe" --hidden`) — 로그인하면 트레이에서 조용히 시작. 포터블판은 배포된 `.exe` 경로를 등록 |
 | 허용 폴더 관리 | 폴더 추가/삭제 UI. **그 밖의 경로는 전부 403** |
 | 명령 실행 3단계 | 꺼짐(기본) / 매번 승인(창에서 직접 승인) / 허용 폴더 자동 실행 |
 | 실시간 타임라인 | 모든 요청의 시각·메서드·경로·상태·응답 시간 |
@@ -81,6 +92,7 @@ PickleLink는 "편의를 위해 PC를 열어주는 앱"이 아니라, **열어�
 - **경로 화이트리스트**: 허용 폴더 밖 경로, `..` 탈출, URL 인코딩(`%2e%2e`) 및 이중 인코딩 우회, 심볼릭 링크 탈출(`realpath` 기준)을 모두 거부합니다. Windows/macOS는 대소문자까지 정규화해 비교합니다.
 - **민감 경로 기본 차단**: `.ssh`, `.aws`, `.gnupg`, `.kube`, `.docker`, `.azure`, `.npmrc`, `.pypirc`, `.netrc`, SSH 개인키, 브라우저 쿠키·비밀번호(`Login Data`, `Cookies`, `Web Data`, `Local State`, `key4.db`), `C:\Windows`·`System32`, macOS `Keychains`, POSIX `/etc`·`/root`·`/proc`·`/sys` 등.
 - **화면 읽기 기본 OFF**: 켜지 않으면 `/api/screen` 은 `403 screen_disabled`. 켜고 끄는 즉시 반영되고 트레이에서도 토글됩니다. Windows 잠금 화면·절전 상태는 OS가 검은 화면만 주므로 캡처되지 않습니다.
+- **화면 조작 기본 OFF**: 켜지 않으면 `/api/input/*` 은 `403 input_disabled`. 토큰이 있어도 앱에서 허용해야만 마우스·키보드가 움직입니다. 키보드로 입력한 글자 내용은 로그·알림에 남기지 않고 길이만 기록합니다. 껐다 켜면 상주 PowerShell 도우미도 내려놓습니다.
 - **명령 실행 기본 OFF**: 켜더라도 작업 폴더는 허용 폴더 안이어야 하고, 타임아웃(기본 30초)·출력 크기 제한(1MB)이 걸립니다. "매번 승인" 모드에서는 앱 창에서 사람이 승인해야 실행됩니다. 상주 셸 세션도 같은 규칙을 그대로 따릅니다.
 - **CORS 없음 + 토큰 필수**: 브라우저 페이지가 몰래 호출해도 응답을 읽을 수 없습니다.
 - **감사 로그**: 모든 요청이 앱 타임라인에 남습니다.
@@ -154,6 +166,9 @@ PickleLink 연결 정보
 | POST | `/api/exec` | `{ "command": "...", "cwd": "...", "timeoutMs": 30000 }` — 상주 셸 세션에서 실행 |
 | GET | `/api/screen?display=&window=&maxWidth=&format=json` | 화면/창 **PNG 캡처** (화면 읽기 허용 시) |
 | GET | `/api/screen/windows` | 캡처 가능한 화면·창 목록 |
+| POST | `/api/input/mouse` | `{ "action": "move\|click\|doubleClick\|down\|up\|drag\|scroll", "x": 640, "y": 360, "imageWidth": 1280, "imageHeight": 720, "button": "left\|right\|middle" }` (화면 조작 허용 시) |
+| POST | `/api/input/keyboard` | `{ "action": "type", "text": "안녕" }` · `{ "action": "press", "keys": "enter" }` · `{ "action": "hotkey", "keys": "ctrl+s" }` |
+| GET | `/api/input/displays` | 모니터별 DIP·물리 픽셀 크기와 배율 (좌표 환산용) |
 
 ```bash
 TOKEN=pk_...
@@ -174,9 +189,17 @@ curl -s -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
 
 # 화면 읽기(앱에서 켠 경우)
 curl -s -H "Authorization: Bearer $TOKEN" "$BASE/api/screen" -o screen.png
+
+# 화면 조작(앱에서 켠 경우) — 방금 받은 PNG 의 픽셀 좌표를 그대로 보냅니다
+curl -s -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"action":"click","x":640,"y":360,"imageWidth":1280,"imageHeight":720}' \
+  $BASE/api/input/mouse
+
+curl -s -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"action":"hotkey","keys":"ctrl+s"}' $BASE/api/input/keyboard
 ```
 
-응답 상태 코드: `200/201` 성공, `400` 잘못된 요청, `401` 토큰 없음/틀림, `403` 허용 폴더 밖·민감 경로·명령 꺼짐·화면 읽기 꺼짐, `404` 없음, `409` 허용 폴더 없음, `413` 본문/명령이 너무 큼, `422` 명령 실패, `503` 이 환경에서 화면 캡처 불가.
+응답 상태 코드: `200/201` 성공, `400` 잘못된 요청, `401` 토큰 없음/틀림, `403` 허용 폴더 밖·민감 경로·명령 꺼짐·화면 읽기/조작 꺼짐, `404` 없음, `409` 허용 폴더 없음, `413` 본문/명령이 너무 큼, `422` 명령 실패, `503` 이 환경에서 화면 캡처·조작 불가, `504` 입력 시간 초과.
 
 ---
 
@@ -201,6 +224,9 @@ src/
     bridge/exec.ts      명령 실행 (타임아웃·출력 제한, 한 번짜리 실행기)
     bridge/shell-worker.ts 상주 셸 세션·워커 풀 (속도 개선, 자동 복구)
     capture.ts          desktopCapturer 화면/창 캡처
+    input/              원격 마우스·키보드 (키 매핑 · 좌표 환산 · PowerShell SendInput 호스트)
+    launch.ts           실행 인자(--hidden/--show) 판단
+    autolaunch.ts       Windows 시작 프로그램 등록·확인 (HKCU Run)
     overlay.ts          다이나믹 아일랜드 "물방울" 오버레이 창
     updater.ts          electron-updater (GitHub Release) 자동 업데이트
     security/token.ts   토큰 생성·해시·상수시간 비교
@@ -218,8 +244,8 @@ tests/                  Vitest
 ### 릴리즈
 
 ```bash
-npm version 0.2.1 --no-git-tag-version   # package.json 버전
-git tag v0.2.1 && git push origin main v0.2.1
+npm version 0.2.2 --no-git-tag-version   # package.json 버전
+git tag v0.2.2 && git push origin main v0.2.2
 ```
 
 태그를 푸시하면 GitHub Actions가 `ubuntu-latest`에서 타입체크·테스트·빌드를 검증하고, `windows-latest`에서 NSIS 설치판과 포터블 `.exe`, `latest.yml`(자동 업데이트 메타데이터)을 만들어 Release에 업로드합니다. 이미 설치한 앱은 다음 실행 때 새 버전을 감지합니다.
@@ -232,6 +258,7 @@ git tag v0.2.1 && git push origin main v0.2.1
 - PC가 켜져 있고 PickleLink가 실행 중일 때만 연결됩니다.
 - 서버는 `127.0.0.1`에만 바인딩되므로 LAN의 다른 기기에서는 직접 접근할 수 없습니다.
 - 화면 읽기는 Windows 잠금 화면(`Win+L`)·절전 상태에서 캡처되지 않습니다. macOS는 시스템 설정의 "화면 기록" 권한이 필요합니다.
+- 화면 조작(원격 마우스·키보드)은 Windows에서만 동작합니다. 관리자 권한으로 실행 중인 창에는 일반 권한 앱이 입력을 넣을 수 없고(UIPI), 잠금 화면에서는 동작하지 않습니다.
 - 포터블 실행판은 자동 업데이트 대상이 아닙니다(설치판 사용 권장).
 - 상주 셸 세션은 5분간 명령이 없으면 스스로 정리되고, 다음 요청 때 다시 만들어집니다.
 - 명령 실행은 셸을 통해 이뤄집니다. "자동 실행" 모드는 신뢰하는 작업에만 잠시 사용하세요.

@@ -87,6 +87,16 @@ export interface ScreenCaptureState {
   note?: string;
 }
 
+/** 원격 마우스·키보드 조작 상태 */
+export interface ScreenControlState {
+  enabled: boolean;
+  /** Windows 에서만 실제로 동작합니다 */
+  available: boolean;
+  /** 허용 시 사용할 수 있는 API 목록 (그대로 피클에게 보여줌) */
+  endpoints: string[];
+  note?: string;
+}
+
 export interface AppState {
   deviceName: string;
   version: string;
@@ -100,8 +110,13 @@ export interface AppState {
   dataDir: string;
   stats: ServerStats;
   screenCapture: ScreenCaptureState;
+  screenControl: ScreenControlState;
   onboardingCompleted: boolean;
   autoLaunch: boolean;
+  /** 자동 시작 등록 실제 상태 설명 (레지스트리 경로 등) */
+  autoLaunchDetail?: string;
+  /** 자동 시작 등록·해제 실패 사유 */
+  autoLaunchError?: string;
   update: UpdateState;
 }
 
@@ -126,6 +141,14 @@ export interface ScreenPreview {
   height: number;
   pngBase64?: string;
   error?: string;
+}
+
+/** 토글 하나를 실제로 반영한 결과 (성공·실패 사유를 UI 에 그대로 보여줌) */
+export interface ToggleResult {
+  ok: boolean;
+  enabled: boolean;
+  message: string;
+  detail?: string;
 }
 
 export interface BridgeEventMap {
@@ -157,6 +180,7 @@ export const IPC = {
   approvalRespond: 'pl:approval:respond',
   screenToggle: 'pl:screen:toggle',
   screenPreview: 'pl:screen:preview',
+  screenControlToggle: 'pl:input:toggle',
   autoLaunchToggle: 'pl:autolaunch:toggle',
   onboardingComplete: 'pl:onboarding:complete',
   onboardingRestart: 'pl:onboarding:restart',
