@@ -6,6 +6,7 @@ import {
   type RequestLogEntry,
   type ApprovalRequest,
   type ScreenPreview,
+  type TailscaleSetupResult,
   type TailscaleState,
   type ToggleResult,
   type TunnelConfigureRequest,
@@ -23,6 +24,8 @@ const api = {
   configureTunnel: (request: TunnelConfigureRequest): Promise<{ ok: boolean; message: string }> =>
     ipcRenderer.invoke(IPC.tunnelConfigure, request),
   checkTailscale: (): Promise<TailscaleState> => ipcRenderer.invoke(IPC.tailscaleCheck),
+  installTailscale: (): Promise<TailscaleSetupResult> => ipcRenderer.invoke(IPC.tailscaleInstall),
+  loginTailscale: (): Promise<TailscaleSetupResult> => ipcRenderer.invoke(IPC.tailscaleLogin),
   installCloudflared: (): Promise<{ ok: boolean; message: string }> => ipcRenderer.invoke(IPC.cloudflaredInstall),
   rotateToken: (): Promise<AppState> => ipcRenderer.invoke(IPC.tokenRotate),
   killSwitch: (): Promise<AppState> => ipcRenderer.invoke(IPC.killSwitch),

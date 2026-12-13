@@ -4,9 +4,20 @@
 PickleLink는 내 컴퓨터에서만 열리는 작은 로컬 API를 만들고, Cloudflare Tunnel로 그 API를 HTTPS 주소로 노출합니다. 피클은 토큰 하나로 그 주소에 접근해 **허용한 폴더의 파일을 읽고 쓰고, 필요하면 명령을 실행하고, 화면을 볼 수 있습니다**.
 
 > Windows · macOS · Linux 데스크톱 앱 (Electron + React + TypeScript)
-> 4단계 온보딩(건너뛰기 가능) · **터널 3가지(임시 / Cloudflare 고정 / Tailscale Funnel)** · 상주 셸 세션 · 화면 읽기 · **화면 조작(마우스·키보드)** · 다이나믹 아일랜드 물방울 알림 · GitHub 자동 업데이트
+> 4단계 온보딩(건너뛰기 가능) · **터널 3가지(임시 / Cloudflare 고정 / Tailscale Funnel)** · **Tailscale 원클릭 설치·로그인** · 상주 셸 세션 · 화면 읽기 · **화면 조작(마우스·키보드)** · 다이나믹 아일랜드 물방울 알림 · GitHub 자동 업데이트
 
 🎬 **[43초 데모 영상 — 설치부터 터널 연결까지](https://github.com/yhs0719yhs/pickle-link/releases/download/v0.2.1/picklelink-demo-v0.2.1.mp4)** (한국어 나레이션·자막)
+
+---
+
+## v0.2.4 에서 달라진 것
+
+| 항목 | 내용 |
+| --- | --- |
+| **Tailscale 원클릭 설치** | Tailscale CLI 가 없으면 온보딩·대시보드(연결·설정 탭)에 **Tailscale 설치** 버튼이 뜹니다. 누르면 `winget install --id Tailscale.Tailscale -e --silent --accept-package-agreements --accept-source-agreements` 를 실행하고, 설치 중 진행률·마지막 로그 줄을 그 자리에 보여줍니다(권한 확인 창은 한 번 뜹니다). 끝나면 CLI 를 다시 찾아 상태를 자동으로 새로 읽습니다. winget 이 없거나 실패하면 `https://tailscale.com/download/windows` 로 안내합니다. |
+| **Tailscale 원클릭 로그인** | 설치되어 있지만 로그인 전(`NeedsLogin`·`NoState`)이면 **Tailscale 로그인** 버튼이 뜹니다. 누르면 `tailscale up` 을 실행해 출력에서 `https://login.tailscale.com/...` 인증 주소를 파싱해 **브라우저를 바로 열어주고**, 같은 링크를 화면에도 보여줍니다(재클릭 가능). 로그인 후에는 상태를 2초 간격으로 다시 읽어 `Running` 이 되면 자동으로 **로그인 완료** 로 바뀌고 바로 Funnel 을 켤 수 있습니다. |
+| **Funnel 활성화 링크** | Funnel 을 열 때 tailnet 에서 HTTPS·funnel 승인이 꺼져 있으면 Tailscale 이 알려주는 활성화 주소를 파싱해 **한 번의 클릭으로 열 수 있는 링크**로 보여줍니다. |
+| **고정 주소 예시 정리** | 저장소의 예시·placeholder·주석·테스트에 있던 개인 도메인을 모두 중립적인 `https://pc.example.com` 으로 바꿨습니다(`tests/privacy.test.ts` 가 다시 들어오지 않게 검사합니다). |
 
 ---
 
@@ -83,6 +94,7 @@ PickleLink는 그 사이를 잇는 **다리**입니다.
 | 상주 셸 워커 | 명령을 상주 세션에서 실행(기본). `persistentShell` 을 끄면 예전처럼 매번 새 프로세스 |
 | Cloudflare Quick Tunnel | cloudflared 자동 탐색, 없으면 앱에서 **원클릭 다운로드**, `auto` 기본(HTTP2/QUIC) · 실패 시 자동 폴백, 시작/중지 |
 | 고정 터널 | **Cloudflare Named Tunnel**(터널 토큰 + 보유 도메인, `--protocol http2` 옵션) 과 **Tailscale Funnel**(PC의 tailscale CLI · tailnet DNSName) — 주소가 바뀌지 않습니다 |
+| Tailscale 원클릭 | CLI 가 없으면 **winget 원클릭 설치**(진행률 표시), 로그인 전이면 **`tailscale up` 원클릭 로그인**(인증 URL 을 파싱해 브라우저 자동 열기) — 준비되면 바로 Funnel 시작 |
 | 화면 읽기 | `desktopCapturer` 로 모니터/창을 PNG 캡처. **기본 꺼짐**, 403 응답으로 차단 |
 | 화면 조작 | 원격 마우스·키보드(`SendInput`) — 이동·클릭·드래그·스크롤·글자 입력·단축키. **기본 꺼짐**(Windows 전용), 입력 내용은 로그에 남기지 않음 |
 | 4단계 온보딩 | 환영 → 설치·권한(폴더·명령 모드·화면 읽기) → 연결 전달(터널 방식 선택·시작·HTTPS 주소·프롬프트 복사) → 대시보드. 오른쪽 위 **건너뛰기**로 바로 시작 가능 |
@@ -132,13 +144,13 @@ macOS/Linux는 소스에서 빌드할 수 있습니다(아래 참고). Windows�
 ### 1) 온보딩 (첫 실행)
 
 1. **환영합니다** — `시작하기`
-2. **설치 & 권한** — cloudflared 상태 확인/원클릭 설치 → 허용 폴더 추가, 명령 실행 모드(`꺼짐 / 매번 승인 / 자동`), 화면 읽기 토글 + 캡처 테스트
+2. **설치 & 권한** — cloudflared 상태 확인/원클릭 설치 → (선택) **Tailscale 설치·로그인** 원클릭 버튼 → 허용 폴더 추가, 명령 실행 모드(`꺼짐 / 매번 승인 / 자동`), 화면 읽기 토글 + 캡처 테스트
 3. **연결 전달** — 터널 방식을 고르고(빠른 임시 / Cloudflare 고정 / Tailscale Funnel) 터널을 켭니다. 피클에게 넘겨줄 프롬프트가 그대로 뜨면 `프롬프트 복사` → 피클 채팅에 붙여넣기 → `끝내기`. (오른쪽 위 `건너뛰기`로 지금 값 그대로 시작할 수도 있습니다.)
 4. **대시보드** — 이후 실행부터는 바로 대시보드로 들어옵니다. (설정 카드에서 "온보딩 처음부터 다시 보기" 가능)
 
 ### 2) 평소
 
-- **연결 탭**에서 터널 방식을 고릅니다. 빠른 임시는 클릭 한 번, Cloudflare 고정은 토큰·주소를 저장한 뒤, Tailscale Funnel은 상태 확인 뒤 시작합니다.
+- **연결 탭**에서 터널 방식을 고릅니다. 빠른 임시는 클릭 한 번, Cloudflare 고정은 토큰·주소를 저장한 뒤, Tailscale Funnel은 **Tailscale 설치 → 로그인** 버튼을 누른 뒤 시작합니다.
 - **터널 시작** → 주소가 뜹니다. 빠른 임시는 `https://….trycloudflare.com`, 고정 터널은 저장한 `https://…` 주소입니다. (cloudflared가 없으면 `cloudflared 원클릭 설치`)
 - **"피클에게 보낼 연결 정보 복사"** → 프롬프트를 피클 채팅에 붙여넣기
 - 피클이 작업을 시작하면 화면 위로 **물방울 알림**이 내려옵니다.
@@ -224,7 +236,7 @@ curl -s -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
 npm install
 npm run dev        # Vite 개발 서버 + Electron
 npm run typecheck  # tsc --noEmit
-npm test           # Vitest (경로 탈출·토큰·API·상주 셸 세션·바이너리·화면 읽기·터널 3방식 176개)
+npm test           # Vitest (경로 탈출·토큰·API·상주 셸 세션·바이너리·화면 읽기·터널 3방식·Tailscale 원클릭 194개)
 npm run build      # dist/main, dist/preload, dist/renderer(index + overlay)
 npm run dist:win   # Windows NSIS + Portable (.exe)
 npm run dist:linux # Linux AppImage
@@ -250,11 +262,13 @@ src/
     cloudflared.ts      바이너리 탐색·다운로드·Quick Tunnel (auto 기본 · 자동 폴백)
     tunnel-modes.ts     터널 방식 검증·인자 생성·토큰 마스킹·Tailscale 상태 파싱 (순수 함수)
     named-tunnel.ts     Cloudflare Named Tunnel 실행 (토큰 로그 비노출)
-    tailscale.ts        Tailscale CLI 탐색·Funnel 열기/내리기
+    tailscale.ts        Tailscale CLI 탐색·Funnel 열기/내리기·Funnel 활성화 URL 파싱
+    tailscale-setup.ts  Tailscale 원클릭 설치(winget)·로그인(tailscale up) 실행기·완료 폴링
     config.ts           설정 저장 (0600)
   preload/              contextBridge API (index, overlay)
   renderer/             React + Tailwind UI (온보딩 · 대시보드 · 오버레이)
   shared/types.ts       공용 타입
+  shared/tailscale.ts   Tailscale 설치·로그인 순수 함수 (단계 판별·인증 URL 파싱·winget 인자)
 tests/                  Vitest
 .github/workflows/      Windows 릴리즈 자동 빌드
 ```
@@ -262,8 +276,8 @@ tests/                  Vitest
 ### 릴리즈
 
 ```bash
-npm version 0.2.3 --no-git-tag-version   # package.json 버전
-git tag v0.2.3 && git push origin main v0.2.3
+npm version 0.2.4 --no-git-tag-version   # package.json 버전
+git tag v0.2.4 && git push origin main v0.2.4
 ```
 
 태그를 푸시하면 GitHub Actions가 `ubuntu-latest`에서 타입체크·테스트·빌드를 검증하고, `windows-latest`에서 NSIS 설치판과 포터블 `.exe`, `latest.yml`(자동 업데이트 메타데이터)을 만들어 Release에 업로드합니다. 이미 설치한 앱은 다음 실행 때 새 버전을 감지합니다.

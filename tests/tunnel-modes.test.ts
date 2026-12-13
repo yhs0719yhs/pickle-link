@@ -29,8 +29,8 @@ const TOKEN = 'eyJhIjoiYWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXoiLCJ0IjoiMTIzNDU2Nzg5M
 
 describe('고정 주소 검증', () => {
   it('https:// 를 자동 보정하고 공백·경로를 정리한다', () => {
-    expect(normalizePublicUrl(' pc.okgood0211.blog ')).toBe('https://pc.okgood0211.blog');
-    expect(normalizePublicUrl('PC.OkGood0211.blog')).toBe('https://pc.okgood0211.blog');
+    expect(normalizePublicUrl(' pc.example.com ')).toBe('https://pc.example.com');
+    expect(normalizePublicUrl('PC.Example.com')).toBe('https://pc.example.com');
     expect(normalizePublicUrl('https://pc.example.com/foo?x=1')).toBe('https://pc.example.com');
     expect(normalizePublicUrl(' http://pc.example.com:8443 ')).toBe('https://pc.example.com:8443');
   });

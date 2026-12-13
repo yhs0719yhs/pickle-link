@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { AppState, ScreenPreview } from '../../shared/types';
 import { api, connectionPrompt, EXEC_OPTIONS, tunnelModeTitle } from './api';
-import { TunnelModeFields, TunnelModePicker } from './tunnel-ui';
+import { TunnelModeFields, TunnelModePicker, TailscaleSetup } from './tunnel-ui';
 import { Badge, CopyButton, ExecPicker, Logo, PulseRing, StepDots, Toggle } from './ui';
 
 const STEPS = ['환영', '설치·권한', '연결 전달', '대시보드'];
@@ -25,13 +25,15 @@ export function Onboarding({
   const tunnelStatus = state.tunnel.status;
   const tunnelRunning = tunnelStatus === 'running' && Boolean(state.tunnel.url);
   const mode = state.tunnel.mode ?? 'quick';
+  const tailscale = state.tunnel.tailscale;
+  const tailscaleReady = Boolean(tailscale?.installed && tailscale?.loggedIn);
   /** 이 방식으로 터널을 켤 준비가 됐는지 (필요한 도구·값이 있는지) */
   const modeReady =
     mode === 'quick'
       ? cloudflaredReady
       : mode === 'cloudflare-named'
         ? Boolean(state.tunnel.tokenSaved && state.tunnel.fixedUrl)
-        : true;
+        : tailscaleReady;
 
   const run = useCallback(
     async (key: string, fn: () => Promise<unknown>, success?: string) => {
@@ -93,12 +95,21 @@ export function Onboarding({
           title: '고정 터널 설정이 필요해요',
           detail: '아래에서 Cloudflare 터널 토큰과 고정 주소를 저장하면 터널을 켤 수 있어요.',
         }
-      : {
-          tone: 'border-white/10 bg-ink-900/40',
-          dot: 'bg-slate-500',
-          title: 'cloudflared가 필요해요',
-          detail: '이전 단계에서 "원클릭 설치"를 먼저 누르면 터널을 켤 수 있어요.',
-        }
+      : mode === 'tailscale-funnel'
+        ? {
+            tone: 'border-amber-400/30 bg-amber-400/[0.06]',
+            dot: 'bg-amber-300',
+            title: 'Tailscale 준비가 필요해요',
+            detail: tailscale?.installed
+              ? '아래 "Tailscale 로그인"을 눌러 브라우저에서 인증을 마치면 Funnel을 켤 수 있어요.'
+              : '아래 "Tailscale 설치"를 누르면 winget으로 설치합니다(권한 확인 창 1회). 설치 뒤 로그인하면 Funnel을 켤 수 있어요.',
+          }
+        : {
+            tone: 'border-white/10 bg-ink-900/40',
+            dot: 'bg-slate-500',
+            title: 'cloudflared가 필요해요',
+            detail: '이전 단계에서 "원클릭 설치"를 먼저 누르면 터널을 켤 수 있어요.',
+          }
     : tunnelRunning
       ? {
           tone: 'border-mint-400/30 bg-mint-400/[0.06]',
@@ -270,7 +281,25 @@ export function Onboarding({
               )}
             </div>
 
-            {/* 2) 권한 */}
+            {/* 2) Tailscale (Funnel용 · 선택) */}
+            <div className="rounded-xl border border-white/[0.07] bg-ink-900/60 p-4">
+              <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <p className="text-[13px] font-bold text-white">
+                    Tailscale Funnel <span className="text-[10.5px] font-semibold text-slate-500">(고정 주소 · 선택)</span>
+                  </p>
+                  <p className="text-[11px] text-slate-500">
+                    내 도메인 없이 PC의 tailnet 주소로 443 HTTPS를 열 때 씁니다. 설치와 로그인을 여기서 한 번에 할 수 있어요.
+                  </p>
+                </div>
+                <Badge tone={tailscaleReady ? 'mint' : tailscale?.installed ? 'amber' : 'neutral'} dot={tailscaleReady}>
+                  {tailscaleReady ? '로그인됨' : tailscale?.installed ? '설치됨 · 로그인 필요' : '설치 필요'}
+                </Badge>
+              </div>
+              <TailscaleSetup state={state} onToast={onToast} compact />
+            </div>
+
+            {/* 3) 권한 */}
             <div className="rounded-xl border border-white/[0.07] bg-ink-900/60 p-4 transition">
               <div className="mb-3 flex items-center justify-between">
                 <p className="text-[13px] font-bold text-white">권한 설정</p>

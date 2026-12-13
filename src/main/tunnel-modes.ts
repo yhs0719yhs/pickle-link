@@ -30,7 +30,7 @@ export function tunnelModeLabel(mode: TunnelMode): string {
 /**
  * 사용자가 입력한 고정 주소를 정리합니다.
  * - 앞뒤·중간 공백 제거, `https://` 자동 보정, 경로·쿼리는 버리고 호스트만 사용
- * - 예: ` pc.okgood0211.blog ` → `https://pc.okgood0211.blog`
+ * - 예: ` pc.example.com ` → `https://pc.example.com`
  */
 export function normalizePublicUrl(input: string): string {
   const raw = String(input ?? '').replace(/\s+/g, '');
@@ -170,8 +170,8 @@ export function tailscaleFunnelOffCommandCandidates(): string[][] {
 export const TAILSCALE_STATUS_ARGS = ['status', '--json'];
 
 /** 설치·로그인 안내 (UI 에 그대로 보여줍니다) */
-export const TAILSCALE_INSTALL_HINT = 'winget install --id Tailscale.Tailscale (또는 https://tailscale.com/download)';
-export const TAILSCALE_LOGIN_HINT = 'tailscale up';
+export const TAILSCALE_INSTALL_HINT = '"Tailscale 설치" 버튼 (또는 https://tailscale.com/download/windows)';
+export const TAILSCALE_LOGIN_HINT = '"Tailscale 로그인" 버튼 (또는 tailscale up)';
 
 export interface TunnelSettings {
   mode: TunnelMode;

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { AppState, TunnelMode } from '../../shared/types';
+import { tailscaleDownloadUrl, tailscaleSetupStage } from '../../shared/tailscale';
 import { api, TUNNEL_MODE_OPTIONS, tunnelModeTitle } from './api';
 import { Badge, Toggle } from './ui';
 
@@ -43,13 +44,37 @@ export function TunnelModePicker({
   );
 }
 
-function TailscaleStatus({ state }: { state: AppState }) {
+export function TailscaleSetup({ state, onToast, compact = false }: { state: AppState; onToast: (message: string) => void; compact?: boolean }) {
   const ts = state.tunnel.tailscale;
+  const platform = state.platform;
+  const stage = tailscaleSetupStage(ts);
+  const busy = ts?.busy;
+  const authUrl = ts?.authUrl;
+  const downloadUrl = tailscaleDownloadUrl(platform);
+  const [working, setWorking] = useState<'install' | 'login' | 'check' | null>(null);
+
   const rows: Array<{ label: string; value: string; ok?: boolean }> = [
-    { label: 'CLI', value: ts?.installed ? '설치됨' : '없음', ok: ts?.installed === true },
-    { label: '로그인', value: ts?.loggedIn ? '되어 있음' : '안 되어 있음', ok: ts?.loggedIn === true },
+    { label: 'CLI', value: ts?.installed ? (ts.version ? `v${ts.version}` : '설치됨') : '없음', ok: ts?.installed === true },
+    { label: '로그인', value: ts?.loggedIn ? '되어 있음' : stage === 'install' ? '설치 후 로그인' : '안 되어 있음', ok: ts?.loggedIn === true },
     { label: 'tailnet 주소', value: ts?.publicUrl ?? ts?.dnsName ?? '—', ok: Boolean(ts?.publicUrl) },
   ];
+
+  const run = async (key: 'install' | 'login' | 'check', fn: () => Promise<{ ok?: boolean; message: string }>) => {
+    setWorking(key);
+    try {
+      const result = await fn();
+      onToast(result.message);
+    } catch (error) {
+      onToast(error instanceof Error ? error.message : 'Tailscale 작업에 실패했습니다.');
+    } finally {
+      setWorking(null);
+    }
+  };
+
+  const installing = busy === 'install' || working === 'install';
+  const loggingIn = busy === 'login' || working === 'login';
+  const checking = working === 'check';
+
   return (
     <div className="space-y-2">
       <div className="grid gap-1.5 sm:grid-cols-3">
@@ -62,16 +87,118 @@ function TailscaleStatus({ state }: { state: AppState }) {
           </div>
         ))}
       </div>
+
+      <div className="flex flex-wrap items-center gap-2">
+        {stage === 'install' && (
+          <button
+            type="button"
+            className="btn-primary !py-1.5 !text-[11.5px]"
+            disabled={installing || platform !== 'win32'}
+            onClick={() => void run('install', () => api.installTailscale())}
+            title={platform === 'win32' ? 'winget으로 Tailscale을 설치합니다' : 'Windows에서만 원클릭 설치를 지원합니다'}
+          >
+            {installing ? '설치 중…' : 'Tailscale 설치'}
+          </button>
+        )}
+        {stage === 'login' && (
+          <button
+            type="button"
+            className="btn-primary !py-1.5 !text-[11.5px]"
+            disabled={loggingIn}
+            onClick={() => void run('login', () => api.loginTailscale())}
+            title="tailscale up 으로 로그인하고 열리는 브라우저로 인증합니다"
+          >
+            {loggingIn ? '로그인 대기 중…' : 'Tailscale 로그인'}
+          </button>
+        )}
+        {stage === 'ready' && (
+          <Badge tone="mint" dot>
+            로그인 완료
+          </Badge>
+        )}
+        <button
+          type="button"
+          className="btn-ghost !py-1.5 !text-[11px]"
+          disabled={checking || state.tunnel.status === 'starting' || installing || loggingIn}
+          onClick={() =>
+            void run('check', async () => {
+              const status = await api.checkTailscale();
+              return {
+                ok: status.installed && status.loggedIn,
+                message: !status.installed
+                  ? 'Tailscale이 설치되어 있지 않습니다.'
+                  : status.loggedIn
+                    ? `Tailscale 준비됨${status.publicUrl ? ` — ${status.publicUrl}` : ''}`
+                    : status.error ?? 'Tailscale 로그인이 필요합니다.',
+              };
+            })
+          }
+        >
+          {checking ? '확인 중…' : '상태 새로고침'}
+        </button>
+        {stage === 'install' && (
+          <button
+            type="button"
+            className="text-[10.5px] font-semibold text-slate-500 hover:text-slate-300"
+            onClick={() => void api.openExternal(downloadUrl)}
+          >
+            직접 설치
+          </button>
+        )}
+      </div>
+
+      {(installing || loggingIn) && (
+        <div className="rounded-lg border border-amber-400/30 bg-amber-400/[0.05] px-2.5 py-2">
+          <div className="flex items-center gap-2 text-[10.5px] text-amber-100">
+            <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-amber-300" />
+            <span className="min-w-0 flex-1 truncate">
+              {installing ? 'winget으로 Tailscale을 설치하는 중…' : '브라우저에서 로그인을 마치면 자동으로 확인합니다…'}
+            </span>
+          </div>
+          {installing && typeof ts?.progress === 'number' && (
+            <div className="mt-1.5 h-1 w-full overflow-hidden rounded-full bg-white/10">
+              <div className="h-full rounded-full bg-mint-400 transition-all" style={{ width: `${ts.progress}%` }} />
+            </div>
+          )}
+          {ts?.detail && (
+            <p className="mono mt-1 truncate text-[10px] leading-relaxed text-amber-100/70" title={ts.detail}>
+              {ts.detail}
+            </p>
+          )}
+        </div>
+      )}
+
+      {authUrl && (
+        <div className="rounded-lg border border-sky-400/30 bg-sky-400/[0.06] px-2.5 py-2">
+          <p className="text-[10.5px] leading-relaxed text-sky-100">
+            {ts?.authKind === 'funnel'
+              ? 'Funnel을 열려면 이 링크에서 HTTPS·funnel 승인을 켜 주세요. (브라우저가 자동으로 열리지 않았다면 눌러 주세요)'
+              : '브라우저가 자동으로 열리지 않았다면 이 로그인 링크를 눌러 주세요.'}
+          </p>
+          <button
+            type="button"
+            className="mono mt-1 block max-w-full truncate text-left text-[10.5px] text-sky-300 underline decoration-sky-400/40 hover:text-sky-200"
+            title={authUrl}
+            onClick={() => void api.openExternal(authUrl)}
+          >
+            {authUrl}
+          </button>
+        </div>
+      )}
+
       {ts?.error && (
         <p className="rounded-lg border border-amber-400/30 bg-amber-400/[0.06] px-2.5 py-1.5 text-[10.5px] leading-relaxed text-amber-100">
           {ts.error}
         </p>
       )}
-      <p className="text-[10.5px] leading-relaxed text-slate-500">
-        Tailscale이 없다면 <code className="mono text-slate-300">winget install --id Tailscale.Tailscale</code> (또는
-        tailscale.com/download)로 설치하고, 앱에서 로그인한 뒤 <code className="mono text-slate-300">tailscale up</code> 하세요.
-        Funnel은 tailnet에서 HTTPS 인증서와 funnel 노드 허용이 켜져 있어야 열립니다.
-      </p>
+
+      {!compact && (
+        <p className="text-[10.5px] leading-relaxed text-slate-500">
+          Windows에서는 <code className="mono text-slate-300">winget</code>으로 설치하고(권한 확인 창이 한 번 뜹니다), 설치만 되어 있으면
+          <code className="mono text-slate-300"> tailscale up</code> 으로 로그인해 브라우저 인증만 마치면 됩니다. Funnel은 tailnet에서 HTTPS
+          인증서와 funnel 노드 허용이 켜져 있어야 열립니다.
+        </p>
+      )}
     </div>
   );
 }
@@ -96,7 +223,6 @@ export function TunnelModeFields({
   const [tokenDraft, setTokenDraft] = useState('');
   const [http2, setHttp2] = useState(state.tunnel.http2 === true);
   const [saving, setSaving] = useState(false);
-  const [checking, setChecking] = useState(false);
   const urlEdited = useRef(false);
 
   // Cloudflare 고정 모드에서 저장된 주소를 입력 칸에 채웁니다. 사용자가 직접 고친 뒤에는 덮어쓰지 않습니다.
@@ -140,20 +266,6 @@ export function TunnelModeFields({
     }
   };
 
-  const checkTailscale = async () => {
-    setChecking(true);
-    try {
-      const status = await api.checkTailscale();
-      if (!status.installed) onToast('Tailscale이 설치되어 있지 않습니다.');
-      else if (!status.loggedIn) onToast(status.error ?? 'Tailscale 로그인이 필요합니다.');
-      else onToast(`Tailscale 준비됨${status.publicUrl ? ` — ${status.publicUrl}` : ''}`);
-    } catch (error) {
-      onToast(error instanceof Error ? error.message : 'Tailscale 상태를 확인하지 못했습니다.');
-    } finally {
-      setChecking(false);
-    }
-  };
-
   if (mode === 'quick') {
     return (
       <p className="rounded-lg border border-white/[0.06] bg-ink-900/40 px-3 py-2 text-[10.5px] leading-relaxed text-slate-500">
@@ -164,19 +276,7 @@ export function TunnelModeFields({
   }
 
   if (mode === 'tailscale-funnel') {
-    return (
-      <div className="space-y-2.5">
-        <TailscaleStatus state={state} />
-        <button
-          type="button"
-          className="btn-ghost !py-1.5 !text-[11px]"
-          disabled={checking || state.tunnel.status === 'starting'}
-          onClick={() => void checkTailscale()}
-        >
-          {checking ? '확인 중…' : 'Tailscale 상태 새로고침'}
-        </button>
-      </div>
-    );
+    return <TailscaleSetup state={state} onToast={onToast} compact={compact} />;
   }
 
   return (
@@ -193,7 +293,7 @@ export function TunnelModeFields({
             urlEdited.current = true;
             setPublicUrlDraft(event.target.value);
           }}
-          placeholder="https://pc.okgood0211.blog"
+          placeholder="https://pc.example.com"
           spellCheck={false}
         />
         {!compact && (

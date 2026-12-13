@@ -194,12 +194,14 @@ function TunnelPanel({
         ? '터널 오류'
         : '터널 꺼짐';
   const needsCloudflared = mode !== 'tailscale-funnel';
+  const tailscale = tunnel.tailscale;
+  const tailscaleReady = Boolean(tailscale?.installed && tailscale?.loggedIn);
   const canStart =
     mode === 'quick'
       ? tunnel.cloudflared.found
       : mode === 'cloudflare-named'
         ? Boolean(tunnel.tokenSaved && tunnel.fixedUrl)
-        : true;
+        : tailscaleReady;
 
   return (
     <Card
@@ -241,7 +243,15 @@ function TunnelPanel({
             )}
           </div>
           <span className="text-[10.5px] text-slate-500">
-            {needsCloudflared ? (tunnel.cloudflared.found ? 'cloudflared 준비됨' : 'cloudflared 없음') : 'Tailscale CLI'}
+            {needsCloudflared
+              ? tunnel.cloudflared.found
+                ? 'cloudflared 준비됨'
+                : 'cloudflared 없음'
+              : tailscaleReady
+                ? 'Tailscale 로그인됨'
+                : tailscale?.installed
+                  ? 'Tailscale 로그인 필요'
+                  : 'Tailscale 없음'}
           </span>
         </div>
 
@@ -275,6 +285,12 @@ function TunnelPanel({
           >
             {tunnel.downloading ? `cloudflared 내려받는 중… ${tunnel.progress ?? 0}%` : 'cloudflared 설치 (공식 바이너리)'}
           </button>
+        )}
+
+        {mode === 'tailscale-funnel' && !canStart && (
+          <p className="rounded-lg border border-amber-400/30 bg-amber-400/[0.06] px-3 py-2 text-[10.5px] leading-relaxed text-amber-100">
+            위의 <b>Tailscale 설치</b> · <b>Tailscale 로그인</b>을 마치면 Funnel을 켤 수 있습니다.
+          </p>
         )}
 
         <div className="flex gap-2">

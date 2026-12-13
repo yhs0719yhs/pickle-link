@@ -6,7 +6,7 @@ export type RunAction = (key: string, fn: () => Promise<unknown>, success?: stri
 function createMockState(): AppState {
   return {
     deviceName: 'DESKTOP-DEMO',
-    version: '0.2.3',
+    version: '0.2.4',
     platform: 'win32',
     server: {
       running: true,
@@ -79,7 +79,7 @@ function createMockState(): AppState {
     onboardingCompleted: false,
     autoLaunch: false,
     autoLaunchDetail: '등록되지 않음',
-    update: { status: 'idle', currentVersion: '0.2.3' },
+    update: { status: 'idle', currentVersion: '0.2.4' },
   };
 }
 
@@ -105,6 +105,13 @@ function createMockApi(): PickleLinkApi {
       checkedAt: Date.now(),
       error: '미리보기에서는 Tailscale 상태를 확인할 수 없습니다.',
     }),
+    installTailscale: async () => ({
+      ok: false,
+      manual: true,
+      downloadUrl: 'https://tailscale.com/download/windows',
+      message: '미리보기에서는 Tailscale을 설치할 수 없습니다.',
+    }),
+    loginTailscale: async () => ({ ok: false, message: '미리보기에서는 Tailscale 로그인을 실행할 수 없습니다.' }),
     installCloudflared: async () => ({ ok: true, message: 'mock' }),
     rotateToken: async () => state,
     killSwitch: async () => state,

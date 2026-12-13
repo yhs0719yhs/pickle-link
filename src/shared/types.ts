@@ -24,6 +24,26 @@ export interface TailscaleState {
   publicUrl?: string;
   error?: string;
   checkedAt?: number;
+  /** 지금 실행 중인 원클릭 작업 (없으면 대기) */
+  busy?: 'install' | 'login';
+  /** 마지막 진행 줄 (winget·tailscale 출력) */
+  detail?: string;
+  /** 설치 진행률 0~100 (알 수 있을 때만) */
+  progress?: number;
+  /** 로그인 또는 Funnel 활성화 주소 — 브라우저로 열 수 있습니다 */
+  authUrl?: string;
+  authKind?: 'login' | 'funnel';
+}
+
+/** Tailscale 원클릭 설치·로그인 실행 결과 (IPC) */
+export interface TailscaleSetupResult {
+  ok: boolean;
+  message: string;
+  /** 자동 설치가 안 될 때 안내할 공식 다운로드 페이지 */
+  downloadUrl?: string;
+  /** 직접 설치해야 하는 경우(다른 OS·winget 없음) */
+  manual?: boolean;
+  authUrl?: string;
 }
 
 export type UpdateStatus =
@@ -220,6 +240,8 @@ export const IPC = {
   tunnelStop: 'pl:tunnel:stop',
   tunnelConfigure: 'pl:tunnel:configure',
   tailscaleCheck: 'pl:tailscale:check',
+  tailscaleInstall: 'pl:tailscale:install',
+  tailscaleLogin: 'pl:tailscale:login',
   cloudflaredInstall: 'pl:cloudflared:install',
   tokenRotate: 'pl:token:rotate',
   killSwitch: 'pl:killswitch',

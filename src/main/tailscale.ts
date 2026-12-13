@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { TailscaleState } from '../shared/types.js';
+import { extractTailscaleAuthUrl } from '../shared/tailscale.js';
 import {
   TAILSCALE_INSTALL_HINT,
   TAILSCALE_LOGIN_HINT,
@@ -160,13 +161,13 @@ export function friendlyTailscaleError(text: string): string {
   const raw = String(text ?? '').trim();
   const tail = raw ? ` (${raw.slice(0, 200)})` : '';
   if (/not logged in|needslogin|logged out|login required|no current user/i.test(raw)) {
-    return `Tailscale 에 로그인되어 있지 않습니다. 터미널에서 "${TAILSCALE_LOGIN_HINT}" 를 실행하거나 Tailscale 앱에서 로그인해 주세요.${tail}`;
+    return `Tailscale 에 로그인되어 있지 않습니다. 앱의 ${TAILSCALE_LOGIN_HINT} 를 눌러 브라우저 로그인을 마쳐 주세요.${tail}`;
   }
   if (/funnel is not enabled|https is not enabled|not enabled on this tailnet|funnel not available|enable https/i.test(raw)) {
-    return `이 tailnet 에서 Funnel/HTTPS 가 꺼져 있습니다. Tailscale 관리 콘솔 > DNS 에서 HTTPS Certificates 를 켜고, Access controls 에서 funnel 노드를 허용해 주세요.${tail}`;
+    return `이 tailnet 에서 Funnel/HTTPS 가 꺼져 있습니다. 안내된 활성화 링크를 열어 HTTPS Certificates 와 funnel 노드를 켜 주세요.${tail}`;
   }
   if (/failed to connect to local tailscaled|tailscaled.*not running|service.*not running|is the tailscale service running/i.test(raw)) {
-    return `Tailscale 서비스가 실행 중이 아닙니다. Tailscale 앱을 실행한 뒤 다시 확인해 주세요. 설치되어 있지 않다면 "${TAILSCALE_INSTALL_HINT}".${tail}`;
+    return `Tailscale 서비스가 실행 중이 아닙니다. Tailscale 앱을 실행한 뒤 다시 확인해 주세요. 설치되어 있지 않다면 ${TAILSCALE_INSTALL_HINT}.${tail}`;
   }
   if (/permission denied|access is denied|sudo|administrator/i.test(raw)) {
     return `권한이 부족합니다. Tailscale 앱이 실행 중인지 확인하고, 필요하면 관리자 권한으로 시도해 주세요.${tail}`;
@@ -177,12 +178,16 @@ export function friendlyTailscaleError(text: string): string {
 export interface TailscaleTunnelHandlers {
   onUrl?: (url: string) => void;
   onLine?: (line: string) => void;
+  /** Funnel/HTTPS 승인이 필요할 때 Tailscale 이 알려주는 활성화 주소 */
+  onAuthUrl?: (url: string) => void;
 }
 
 export interface TailscaleStartResult {
   ok: boolean;
   url?: string;
   error?: string;
+  /** Funnel/HTTPS 승인을 켜야 할 때 열어 줄 주소 */
+  authUrl?: string;
 }
 
 export class TailscaleTunnel {
@@ -192,9 +197,15 @@ export class TailscaleTunnel {
   private handlers: TailscaleTunnelHandlers = {};
   private commands: string[] = [];
   private publicUrl = '';
+  private lastAuthUrl = '';
 
   get running(): boolean {
     return this.active;
+  }
+
+  /** 마지막으로 확인된 Funnel 활성화 주소 (없으면 빈 문자열) */
+  get authUrl(): string {
+    return this.lastAuthUrl;
   }
 
   get url(): string {
@@ -217,6 +228,7 @@ export class TailscaleTunnel {
     this.handlers = handlers;
     this.commands = [];
     this.publicUrl = '';
+    this.lastAuthUrl = '';
     this.active = false;
 
     const timeoutMs = options.timeoutMs ?? 30_000;
@@ -234,13 +246,20 @@ export class TailscaleTunnel {
       }
       lastError = text || result.error || '';
       // 로그인/권한/활성화 문제는 명령 형식을 바꿔도 같으므로 바로 안내로 넘어갑니다.
+      const authUrl = extractTailscaleAuthUrl(lastError);
+      if (authUrl) {
+        this.lastAuthUrl = authUrl;
+        this.handlers.onAuthUrl?.(authUrl);
+      }
       if (/not logged in|needslogin|logged out|funnel is not enabled|https is not enabled|not enabled on this tailnet|permission denied|access is denied/i.test(lastError)) {
         break;
       }
     }
 
     if (!opened) {
-      return { ok: false, error: friendlyTailscaleError(lastError) };
+      const authUrl = this.lastAuthUrl || extractTailscaleAuthUrl(lastError);
+      if (authUrl) this.handlers.onAuthUrl?.(authUrl);
+      return { ok: false, error: friendlyTailscaleError(lastError), authUrl: authUrl || undefined };
     }
 
     // Funnel 은 이미 열렸습니다. 주소를 읽지 못해도 stop() 으로 내릴 수 있게 상태를 남깁니다.

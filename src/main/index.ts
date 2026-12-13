@@ -5,7 +5,9 @@ import os from 'node:os';
 import { BridgeServer } from './bridge/server.js';
 import { QuickTunnel, downloadCloudflared, findCloudflared } from './cloudflared.js';
 import { NamedTunnel } from './named-tunnel.js';
-import { TailscaleTunnel, findTailscale, readTailscaleStatus } from './tailscale.js';
+import { TailscaleTunnel, findTailscale, readTailscaleStatus, runTailscaleCommand } from './tailscale.js';
+import { TailscaleSetupRunner, waitForTailscaleRunning } from './tailscale-setup.js';
+import { extractTailscaleAuthUrl, tailscaleDownloadUrl } from '../shared/tailscale.js';
 import {
   TAILSCALE_INSTALL_HINT,
   TAILSCALE_LOGIN_HINT,
@@ -35,6 +37,7 @@ import {
   type OverlayPayload,
   type RequestLogEntry,
   type ScreenPreview,
+  type TailscaleSetupResult,
   type TailscaleState,
   type ToggleResult,
   type TunnelConfigureRequest,
@@ -61,9 +64,13 @@ let ipcRegistered = false;
 let pendingShow = false;
 
 const quickTunnel = new QuickTunnel();
+const tailscaleSetup = new TailscaleSetupRunner();
 const namedTunnel = new NamedTunnel();
 const tailscaleTunnel = new TailscaleTunnel();
 let tailscaleState: TailscaleState = { installed: false, loggedIn: false };
+/** 진행 중인 로그인 작업 (중복 실행 방지) */
+let tailscaleLoginTask: Promise<void> | null = null;
+let lastTailscaleBroadcast = 0;
 const logs: RequestLogEntry[] = [];
 const pendingApprovals: ApprovalRequest[] = [];
 let approvalWaiters = new Map<string, (approved: boolean) => void>();
@@ -428,7 +435,7 @@ async function startNamedTunnel(): Promise<{ ok: boolean; message: string }> {
 async function startTailscaleTunnel(): Promise<{ ok: boolean; message: string }> {
   const found = findTailscale();
   if (!found.found || !found.path) {
-    const message = `Tailscale이 설치되어 있지 않습니다. "${TAILSCALE_INSTALL_HINT}" 로 설치한 뒤 다시 시도해 주세요.`;
+    const message = `Tailscale이 설치되어 있지 않습니다. ${TAILSCALE_INSTALL_HINT} 로 설치한 뒤 다시 시도해 주세요.`;
     tailscaleState = { installed: false, loggedIn: false, checkedAt: Date.now(), error: message };
     setTunnelState({ status: 'error', url: '', error: message, tailscale: tailscaleState });
     return { ok: false, message: 'Tailscale이 필요합니다.' };
@@ -439,23 +446,39 @@ async function startTailscaleTunnel(): Promise<{ ok: boolean; message: string }>
   setTunnelState({ tailscale: status });
   if (!status.loggedIn) {
     const message =
-      status.error ??
-      `Tailscale에 로그인되어 있지 않습니다. 터미널에서 "${TAILSCALE_LOGIN_HINT}" 를 실행하거나 Tailscale 앱에서 로그인해 주세요.`;
+      status.error ?? `Tailscale에 로그인되어 있지 않습니다. ${TAILSCALE_LOGIN_HINT} 를 눌러 로그인해 주세요.`;
     setTunnelState({ status: 'error', url: '', error: message });
     return { ok: false, message };
   }
 
-  const result = await tailscaleTunnel.start(found.path, bridge.port, {
-    onLine: (line) => console.log('[tailscale]', line),
-  }, { status });
+  const result = await tailscaleTunnel.start(
+    found.path,
+    bridge.port,
+    {
+      onLine: (line) => console.log('[tailscale]', line),
+      onAuthUrl: (url) => {
+        tailscaleState = { ...tailscaleState, authUrl: url, authKind: 'funnel' };
+        pushTailscaleState(true);
+      },
+    },
+    { status },
+  );
   if (!result.ok || !result.url) {
     const message = result.error ?? 'Tailscale Funnel을 열지 못했습니다.';
-    setTunnelState({ status: 'error', url: '', error: message });
+    const authUrl = result.authUrl ?? tailscaleTunnel.authUrl;
+    tailscaleState = {
+      ...tailscaleState,
+      authUrl: authUrl || tailscaleState.authUrl,
+      authKind: authUrl ? 'funnel' : tailscaleState.authKind,
+      error: message,
+      checkedAt: Date.now(),
+    };
+    setTunnelState({ status: 'error', url: '', error: message, tailscale: tailscaleState });
     return { ok: false, message };
   }
 
   bridge.setPublicUrl(result.url);
-  tailscaleState = { ...status, publicUrl: result.url };
+  tailscaleState = { ...status, publicUrl: result.url, authUrl: undefined, authKind: undefined, error: undefined, checkedAt: Date.now() };
   setTunnelState({
     status: 'running',
     url: result.url,
@@ -493,6 +516,8 @@ async function configureTunnel(draft: TunnelConfigureRequest): Promise<{ ok: boo
     saveConfig();
     if (modeChanged && activeTunnelRunning()) await stopTunnel();
     pushState();
+    // Tailscale 방식을 고르면 설치·로그인 상태를 바로 읽어 버튼을 맞춥니다.
+    if (resolved.settings.mode === 'tailscale-funnel') void checkTailscale();
     return { ok: true, message: '터널 설정을 저장했습니다.' };
   } catch (error) {
     const message =
@@ -505,21 +530,343 @@ async function configureTunnel(draft: TunnelConfigureRequest): Promise<{ ok: boo
   }
 }
 
+/** 마지막 줄만 짧게 (winget/tailscale 출력을 그대로 화면에 쏟지 않게) */
+function lastOutputLine(text: string): string {
+  const lines = String(text ?? '')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  return (lines[lines.length - 1] ?? '').slice(0, 200);
+}
+
+/** 진행 로그는 매우 자주 오므로 화면 방송만 300ms 에 한 번 합니다(트레이 재구성 제외). */
+function pushTailscaleState(force = false): void {
+  const now = Date.now();
+  if (!force && now - lastTailscaleBroadcast < 300) return;
+  lastTailscaleBroadcast = now;
+  broadcast(IPC.stateUpdate, buildState());
+}
+
+function patchTailscaleState(patch: Partial<TailscaleState>, options: { force?: boolean } = {}): TailscaleState {
+  tailscaleState = { ...tailscaleState, ...patch };
+  pushTailscaleState(options.force === true);
+  return tailscaleState;
+}
+
+/** 설치 직후에는 서비스·바이너리가 늦게 올라올 수 있어 몇 번 다시 찾아봅니다. */
+async function waitForTailscaleBinary(attempts = 6, intervalMs = 1_500): Promise<ReturnType<typeof findTailscale>> {
+  for (let index = 0; index < attempts; index += 1) {
+    const found = findTailscale();
+    if (found.found) return found;
+    if (index < attempts - 1) await new Promise((resolve) => setTimeout(resolve, intervalMs));
+  }
+  return findTailscale();
+}
+
 /** Tailscale CLI 설치·로그인 상태를 확인해 상태 배지에 반영합니다. */
 async function checkTailscale(): Promise<TailscaleState> {
   const found = findTailscale();
   if (!found.found || !found.path) {
     tailscaleState = {
+      ...tailscaleState,
+      installed: false,
+      path: undefined,
+      loggedIn: false,
+      dnsName: undefined,
+      publicUrl: undefined,
+      checkedAt: Date.now(),
+      detail: tailscaleState.busy ? tailscaleState.detail : undefined,
+      error: `Tailscale이 설치되어 있지 않습니다. ${TAILSCALE_INSTALL_HINT}`,
+    };
+  } else {
+    const status = await readTailscaleStatus(found.path);
+    tailscaleState = {
+      ...status,
+      busy: tailscaleState.busy,
+      detail: tailscaleState.detail,
+      progress: tailscaleState.progress,
+      // 로그인되면 로그인 안내 링크는 더 보여줄 필요가 없습니다.
+      authUrl: status.loggedIn ? undefined : tailscaleState.authUrl,
+      authKind: status.loggedIn ? undefined : tailscaleState.authKind,
+    };
+  }
+  pushTailscaleState(true);
+  return tailscaleState;
+}
+
+/**
+ * Tailscale 원클릭 설치 — Windows 에서 winget 으로 설치하고, 끝나면 상태를 다시 읽습니다.
+ * winget 이 없거나 실패하면 공식 설치 페이지로 안내합니다(설치 자체는 사용자가 직접).
+ */
+async function installTailscale(): Promise<TailscaleSetupResult> {
+  const platform = process.platform;
+  const downloadUrl = tailscaleDownloadUrl(platform);
+  if (tailscaleSetup.running) {
+    return { ok: false, message: 'Tailscale 설치·로그인이 이미 진행 중입니다. 잠시만 기다려 주세요.' };
+  }
+  if (platform !== 'win32') {
+    return {
+      ok: false,
+      manual: true,
+      downloadUrl,
+      message: `원클릭 설치는 Windows에서만 지원합니다. ${downloadUrl} 에서 설치해 주세요.`,
+    };
+  }
+  if (findTailscale().found) {
+    await checkTailscale();
+    return { ok: true, message: 'Tailscale이 이미 설치되어 있습니다. 필요하면 "Tailscale 로그인"을 눌러 주세요.' };
+  }
+
+  const winget = await runTailscaleCommand('winget', ['--version'], 20_000);
+  if (winget.code !== 0) {
+    const detail = lastOutputLine(winget.stderr || winget.error || '');
+    tailscaleState = {
+      ...tailscaleState,
       installed: false,
       loggedIn: false,
       checkedAt: Date.now(),
-      error: `Tailscale이 설치되어 있지 않습니다. "${TAILSCALE_INSTALL_HINT}"`,
+      busy: undefined,
+      progress: undefined,
+      error: `winget을 실행하지 못했습니다. ${downloadUrl} 에서 설치 파일을 받아 실행해 주세요.${detail ? ` (${detail})` : ''}`,
     };
-  } else {
-    tailscaleState = await readTailscaleStatus(found.path);
+    pushTailscaleState(true);
+    return {
+      ok: false,
+      manual: true,
+      downloadUrl,
+      message: 'winget을 찾지 못했습니다. 공식 설치 파일로 설치해 주세요.',
+    };
   }
-  setTunnelState({ tailscale: tailscaleState });
-  return tailscaleState;
+
+  patchTailscaleState(
+    {
+      installed: false,
+      loggedIn: false,
+      busy: 'install',
+      progress: undefined,
+      detail: 'winget으로 Tailscale을 설치하는 중…',
+      error: undefined,
+      authUrl: undefined,
+      authKind: undefined,
+    },
+    { force: true },
+  );
+
+  const result = await tailscaleSetup.install({
+    onLine: (line) => patchTailscaleState({ detail: line.slice(0, 200) }),
+    onProgress: (percent) => patchTailscaleState({ progress: percent }),
+  });
+
+  const found = await waitForTailscaleBinary();
+  if (found.found && found.path) {
+    const status = await readTailscaleStatus(found.path);
+    tailscaleState = {
+      ...status,
+      busy: undefined,
+      detail: undefined,
+      progress: undefined,
+      authUrl: undefined,
+      authKind: undefined,
+      error: status.error,
+      checkedAt: Date.now(),
+    };
+    pushTailscaleState(true);
+    return {
+      ok: true,
+      message: status.loggedIn
+        ? `Tailscale 설치·로그인 완료 — ${status.publicUrl ?? 'tailnet 주소'} 로 Funnel을 열 수 있습니다.`
+        : 'Tailscale 설치를 마쳤습니다. 이제 "Tailscale 로그인"을 눌러 주세요.',
+    };
+  }
+
+  const detail = lastOutputLine(result.stderr || result.error || '');
+  tailscaleState = {
+    ...tailscaleState,
+    installed: false,
+    loggedIn: false,
+    busy: undefined,
+    progress: undefined,
+    checkedAt: Date.now(),
+    error: `winget 설치가 끝났지만 Tailscale을 찾지 못했습니다. ${downloadUrl} 에서 직접 설치해 주세요.${detail ? ` (${detail})` : ''}`,
+  };
+  pushTailscaleState(true);
+  return {
+    ok: false,
+    manual: true,
+    downloadUrl,
+    message: '자동 설치를 마치지 못했습니다. 공식 설치 파일로 설치해 주세요.',
+  };
+}
+
+/**
+ * `tailscale up` 으로 로그인 — 출력에서 로그인 주소를 찾으면 브라우저를 바로 열고,
+ * status 가 Running 이 될 때까지 상태를 다시 읽습니다. IPC 는 바로 돌아갑니다.
+ */
+async function loginTailscale(): Promise<TailscaleSetupResult> {
+  const downloadUrl = tailscaleDownloadUrl(process.platform);
+  const found = findTailscale();
+  if (!found.found || !found.path) {
+    tailscaleState = {
+      ...tailscaleState,
+      installed: false,
+      loggedIn: false,
+      busy: undefined,
+      detail: undefined,
+      progress: undefined,
+      checkedAt: Date.now(),
+      error: 'Tailscale이 설치되어 있지 않습니다. "Tailscale 설치"를 먼저 눌러 주세요.',
+    };
+    pushTailscaleState(true);
+    return { ok: false, manual: true, downloadUrl, message: 'Tailscale을 먼저 설치해 주세요.' };
+  }
+  if (tailscaleSetup.running || tailscaleLoginTask) {
+    return {
+      ok: false,
+      message: 'Tailscale 로그인이 이미 진행 중입니다. 브라우저에서 로그인을 마쳐 주세요.',
+      authUrl: tailscaleState.authUrl,
+    };
+  }
+
+  const current = await readTailscaleStatus(found.path);
+  if (current.loggedIn) {
+    tailscaleState = {
+      ...current,
+      busy: undefined,
+      detail: undefined,
+      progress: undefined,
+      authUrl: undefined,
+      authKind: undefined,
+    };
+    pushTailscaleState(true);
+    return {
+      ok: true,
+      message: `이미 Tailscale에 로그인되어 있습니다${current.publicUrl ? ` — ${current.publicUrl}` : ''}.`,
+    };
+  }
+
+  tailscaleState = {
+    ...tailscaleState,
+    installed: true,
+    path: found.path,
+    loggedIn: false,
+    backendState: current.backendState,
+    checkedAt: Date.now(),
+    busy: 'login',
+    progress: undefined,
+    detail: 'tailscale up 실행 중… 로그인 주소를 기다리는 중입니다.',
+    authUrl: undefined,
+    authKind: undefined,
+    error: undefined,
+  };
+  pushTailscaleState(true);
+  tailscaleLoginTask = runTailscaleLogin(found.path).finally(() => {
+    tailscaleLoginTask = null;
+  });
+  return { ok: true, message: 'Tailscale 로그인을 시작했습니다. 잠시 후 열리는 브라우저에서 로그인해 주세요.' };
+}
+
+async function runTailscaleLogin(binPath: string): Promise<void> {
+  let authUrl = '';
+  let loginEnded = false;
+  const login = tailscaleSetup.login(binPath, {
+    timeoutMs: 5 * 60_000,
+    onLine: (line) => {
+      if (extractTailscaleAuthUrl(line)) return; // onAuthUrl 에서 처리
+      if (!authUrl) patchTailscaleState({ detail: line.slice(0, 200) });
+    },
+    onAuthUrl: (url) => {
+      if (url === authUrl) return;
+      authUrl = url;
+      patchTailscaleState(
+        { authUrl: url, authKind: 'login', detail: '브라우저에서 Tailscale 로그인을 마쳐 주세요.' },
+        { force: true },
+      );
+      void shell.openExternal(url).catch((error) => console.error('tailscale login url open failed', error));
+    },
+  });
+
+  const polling = waitForTailscaleRunning({
+    binPath,
+    readStatus: readTailscaleStatus,
+    timeoutMs: 5 * 60_000,
+    intervalMs: 2_000,
+    shouldStop: () => loginEnded,
+    onTick: (state) => {
+      if (state.loggedIn) return;
+      patchTailscaleState({
+        installed: true,
+        path: binPath,
+        loggedIn: false,
+        backendState: state.backendState,
+        detail: authUrl ? '브라우저에서 로그인을 마치면 자동으로 확인됩니다…' : 'Tailscale 상태를 확인하는 중…',
+      });
+    },
+  });
+
+  // `tailscale up` 은 로그인이 끝나거나 실패하면 종료됩니다. 그때까지 상태를 계속 읽습니다.
+  const result = await login;
+  loginEnded = true;
+  const waited = await polling;
+  const status = waited.ok ? waited.state : await readTailscaleStatus(binPath);
+
+  if (status.loggedIn) {
+    tailscaleSetup.cancel();
+    tailscaleState = {
+      ...status,
+      busy: undefined,
+      detail: 'Tailscale 로그인 완료',
+      progress: undefined,
+      authUrl: undefined,
+      authKind: undefined,
+      error: undefined,
+      checkedAt: Date.now(),
+    };
+    pushTailscaleState(true);
+    notify('Tailscale 로그인 완료', `${status.publicUrl ?? 'tailnet 주소'} 로 Funnel을 열 수 있습니다.`);
+    return;
+  }
+
+  // 방금 로그인했는데 서비스가 올라오는 중일 수 있어 짧게 더 확인합니다.
+  if (result.code === 0) {
+    const grace = await waitForTailscaleRunning({
+      binPath,
+      readStatus: readTailscaleStatus,
+      timeoutMs: 15_000,
+      intervalMs: 1_500,
+    });
+    if (grace.ok) {
+      tailscaleState = {
+        ...grace.state,
+        busy: undefined,
+        detail: 'Tailscale 로그인 완료',
+        progress: undefined,
+        authUrl: undefined,
+        authKind: undefined,
+        error: undefined,
+        checkedAt: Date.now(),
+      };
+      pushTailscaleState(true);
+      notify('Tailscale 로그인 완료', `${grace.state.publicUrl ?? 'tailnet 주소'} 로 Funnel을 열 수 있습니다.`);
+      return;
+    }
+  }
+
+  const detail = lastOutputLine(result.stderr || result.error || '');
+  const message = authUrl
+    ? `브라우저에서 로그인을 마치지 못했습니다. "Tailscale 로그인"을 다시 눌러 주세요${detail ? ` (${detail})` : '.'}`
+    : `Tailscale 로그인을 확인하지 못했습니다.${detail ? ` (${detail})` : ' Tailscale 앱에서 로그인한 뒤 상태 새로고침을 눌러 주세요.'}`;
+  tailscaleState = {
+    ...tailscaleState,
+    busy: undefined,
+    detail: undefined,
+    progress: undefined,
+    loggedIn: false,
+    checkedAt: Date.now(),
+    error: message,
+    authUrl: authUrl || undefined,
+    authKind: authUrl ? 'login' : undefined,
+  };
+  pushTailscaleState(true);
 }
 
 async function installCloudflared(): Promise<{ ok: boolean; message: string }> {
@@ -656,6 +1003,8 @@ function registerIpc(): void {
   });
   ipcMain.handle(IPC.tunnelConfigure, (_e, draft: TunnelConfigureRequest) => configureTunnel(draft ?? {}));
   ipcMain.handle(IPC.tailscaleCheck, () => checkTailscale());
+  ipcMain.handle(IPC.tailscaleInstall, () => installTailscale());
+  ipcMain.handle(IPC.tailscaleLogin, () => loginTailscale());
   ipcMain.handle(IPC.cloudflaredInstall, () => installCloudflared());
 
   ipcMain.handle(IPC.tokenRotate, async () => {
@@ -961,6 +1310,8 @@ async function bootstrap(): Promise<void> {
 
   const tailscale = findTailscale();
   tailscaleState = { installed: tailscale.found, path: tailscale.path, loggedIn: false };
+  // 설치되어 있으면 로그인 상태까지 읽어 둡니다(대시보드 버튼이 바로 맞게).
+  if (tailscale.found) void checkTailscale();
 
   bridge = new BridgeServer({
     port: config.port,
@@ -1060,9 +1411,6 @@ async function bootstrap(): Promise<void> {
 
   if (config.tunnelAutoStart) {
     void startTunnel();
-  } else if (config.tunnelMode === 'tailscale-funnel') {
-    // Tailscale 방식이면 로그인·DNS 상태를 미리 읽어 배지에 보여줍니다.
-    void checkTailscale();
   }
 }
 
@@ -1123,6 +1471,7 @@ app.on('will-quit', () => {
   void quickTunnel.stop();
   void namedTunnel.stop();
   void tailscaleTunnel.stop();
+  tailscaleSetup.cancel();
   void bridge?.stop();
   inputHooks?.dispose();
   overlay?.destroy();
