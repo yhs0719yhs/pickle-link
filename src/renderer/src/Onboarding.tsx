@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { AppState, ScreenPreview } from '../../shared/types';
-import { api, connectionPrompt, EXEC_OPTIONS } from './api';
+import { api, connectionPrompt, EXEC_OPTIONS, tunnelModeTitle } from './api';
+import { TunnelModeFields, TunnelModePicker } from './tunnel-ui';
 import { Badge, CopyButton, ExecPicker, Logo, PulseRing, StepDots, Toggle } from './ui';
 
 const STEPS = ['환영', '설치·권한', '연결 전달', '대시보드'];
@@ -23,6 +24,14 @@ export function Onboarding({
   const cloudflaredReady = state.tunnel.cloudflared.found;
   const tunnelStatus = state.tunnel.status;
   const tunnelRunning = tunnelStatus === 'running' && Boolean(state.tunnel.url);
+  const mode = state.tunnel.mode ?? 'quick';
+  /** 이 방식으로 터널을 켤 준비가 됐는지 (필요한 도구·값이 있는지) */
+  const modeReady =
+    mode === 'quick'
+      ? cloudflaredReady
+      : mode === 'cloudflare-named'
+        ? Boolean(state.tunnel.tokenSaved && state.tunnel.fixedUrl)
+        : true;
 
   const run = useCallback(
     async (key: string, fn: () => Promise<unknown>, success?: string) => {
@@ -54,35 +63,60 @@ export function Onboarding({
     }
   };
 
+  /** 건너뛰기 — 지금 저장된 값(없으면 기본값) 그대로 온보딩을 끝내고 대시보드로 갑니다. */
+  const skip = async () => {
+    setBusy('skip');
+    try {
+      await api.completeOnboarding(true);
+      onToast('지금 설정 그대로 시작합니다 — 대시보드에서 언제든 바꿀 수 있어요.');
+      onDone();
+    } finally {
+      setBusy(null);
+    }
+  };
+
   // 3단계(연결 전달)에 들어오면 cloudflared 가 준비된 경우 터널을 자동으로 켭니다.
+  // 고정 터널은 토큰·주소를 저장한 뒤 직접 시작해야 하므로 자동 시작하지 않습니다.
   useEffect(() => {
-    if (step !== 2 || !cloudflaredReady) return;
+    if (step !== 2 || mode !== 'quick' || !cloudflaredReady) return;
     if (state.tunnel.status !== 'stopped') return;
     if (tunnelAutoTried.current) return;
     tunnelAutoTried.current = true;
     void run('tunnel', () => api.startTunnel());
-  }, [step, cloudflaredReady, state.tunnel.status, run]);
+  }, [step, mode, cloudflaredReady, state.tunnel.status, run]);
 
-  const tunnelPanel = !cloudflaredReady
-    ? {
-        tone: 'border-white/10 bg-ink-900/40',
-        dot: 'bg-slate-500',
-        title: 'cloudflared가 필요해요',
-        detail: '이전 단계에서 "원클릭 설치"를 먼저 누르면 터널을 켤 수 있어요.',
-      }
+  const tunnelPanel = !modeReady
+    ? mode === 'cloudflare-named'
+      ? {
+          tone: 'border-amber-400/30 bg-amber-400/[0.06]',
+          dot: 'bg-amber-300',
+          title: '고정 터널 설정이 필요해요',
+          detail: '아래에서 Cloudflare 터널 토큰과 고정 주소를 저장하면 터널을 켤 수 있어요.',
+        }
+      : {
+          tone: 'border-white/10 bg-ink-900/40',
+          dot: 'bg-slate-500',
+          title: 'cloudflared가 필요해요',
+          detail: '이전 단계에서 "원클릭 설치"를 먼저 누르면 터널을 켤 수 있어요.',
+        }
     : tunnelRunning
       ? {
           tone: 'border-mint-400/30 bg-mint-400/[0.06]',
           dot: 'bg-mint-400',
-          title: 'HTTPS 주소 준비됨',
-          detail: `피클은 이 주소로 접속합니다${state.tunnel.protocol ? ` · 프로토콜 ${state.tunnel.protocol}` : ''}.`,
+          title: mode === 'quick' ? 'HTTPS 주소 준비됨' : '고정 주소로 연결됨',
+          detail: `피클은 이 주소로 접속합니다${state.tunnel.protocol ? ` · ${mode === 'tailscale-funnel' ? 'Funnel' : `프로토콜 ${state.tunnel.protocol}`}` : ''}.`,
         }
       : tunnelStatus === 'starting'
         ? {
             tone: 'border-amber-400/30 bg-amber-400/[0.06]',
             dot: 'bg-amber-300 animate-pulse',
             title: '터널 연결 중…',
-            detail: 'cloudflared가 HTTPS 주소를 만드는 중이에요. 보통 3~10초 걸립니다.',
+            detail:
+              mode === 'quick'
+                ? 'cloudflared가 HTTPS 주소를 만드는 중이에요. 보통 3~10초 걸립니다.'
+                : mode === 'cloudflare-named'
+                  ? '저장한 토큰으로 고정 터널에 붙는 중이에요. 연결이 확인되면 아래 주소가 활성화됩니다.'
+                  : 'Tailscale Funnel을 여는 중이에요.',
           }
         : tunnelStatus === 'error'
           ? {
@@ -95,7 +129,7 @@ export function Onboarding({
               tone: 'border-amber-400/30 bg-amber-400/[0.06]',
               dot: 'bg-amber-300',
               title: '터널 시작 필요',
-              detail: '지금 프롬프트에는 PC 안 주소(127.0.0.1)만 담깁니다. 터널을 켜야 피클이 밖에서 접속할 수 있어요.',
+              detail: `지금 프롬프트에는 PC 안 주소(127.0.0.1)만 담깁니다. ${tunnelModeTitle(mode)}를 켜야 피클이 밖에서 접속할 수 있어요.`,
             };
 
   return (
@@ -108,7 +142,18 @@ export function Onboarding({
             <p className="text-[11px] text-slate-400">피클과 이 PC를 잇는 첫 설정</p>
           </div>
         </div>
-        <StepDots current={step} labels={STEPS} />
+        <div className="flex items-center gap-3">
+          <StepDots current={step} labels={STEPS} />
+          <button
+            type="button"
+            className="btn-ghost !py-1.5 !text-[11.5px]"
+            disabled={busy === 'skip'}
+            onClick={() => void skip()}
+            title="지금까지 저장된 값(없으면 기본값)으로 시작하고 대시보드로 바로 갑니다"
+          >
+            건너뛰기
+          </button>
+        </div>
       </header>
 
       <div className="card relative overflow-hidden p-0">
@@ -180,7 +225,8 @@ export function Onboarding({
             <div>
               <h2 className="text-[19px] font-extrabold tracking-tight text-white">설치 &amp; 권한</h2>
               <p className="mt-1 text-xs leading-relaxed text-slate-400">
-                터널 도구를 준비하고, 피클이 다뤄도 되는 범위를 정합니다. 나중에 대시보드에서 언제든 바꿀 수 있어요.
+                터널 도구를 준비하고, 피클이 다뤄도 되는 범위를 정합니다. Cloudflare 방식(빠른·고정)은 cloudflared가 필요하고, Tailscale
+                Funnel은 Tailscale만 있으면 됩니다. 나중에 대시보드에서 언제든 바꿀 수 있어요.
               </p>
             </div>
 
@@ -199,8 +245,8 @@ export function Onboarding({
                     <p className="text-[13px] font-bold text-white">cloudflared</p>
                     <p className="text-[11px] text-slate-500">
                       {cloudflaredReady
-                        ? '설치되어 있습니다. 공유기 설정 없이 HTTPS 주소를 만들 수 있어요.'
-                        : '아직 없습니다. 공식 바이너리를 앱이 바로 내려받습니다.'}
+                        ? '설치되어 있습니다. 빠른·고정 Cloudflare 터널에 바로 쓸 수 있어요.'
+                        : '빠른·고정 Cloudflare 터널에 필요합니다. Tailscale Funnel만 쓸 거라면 넘어가도 됩니다.'}
                     </p>
                   </div>
                 </div>
@@ -224,14 +270,7 @@ export function Onboarding({
               )}
             </div>
 
-            {/* 2) 권한 — cloudflared 가 준비되면 나타납니다 */}
-            {!cloudflaredReady && (
-              <div className="rounded-xl border border-dashed border-white/10 bg-ink-900/40 p-4 text-[11.5px] leading-relaxed text-slate-500">
-                <p className="mb-1 font-bold text-slate-300">권한 설정은 cloudflared 설치 후에 열립니다</p>
-                위의 <b className="text-slate-200">원클릭 설치</b>를 누르면 허용 폴더·명령 실행 모드·화면 읽기를 바로 정할 수 있어요.
-              </div>
-            )}
-            {cloudflaredReady && (
+            {/* 2) 권한 */}
             <div className="rounded-xl border border-white/[0.07] bg-ink-900/60 p-4 transition">
               <div className="mb-3 flex items-center justify-between">
                 <p className="text-[13px] font-bold text-white">권한 설정</p>
@@ -312,7 +351,6 @@ export function Onboarding({
                 </div>
               </div>
             </div>
-            )}
 
             <div className="flex items-center justify-between">
               <button type="button" className="btn-ghost !py-2 !text-xs" onClick={() => setStep(0)}>
@@ -333,6 +371,23 @@ export function Onboarding({
                 터널을 켜면 외부에서 접속할 수 있는 HTTPS 주소가 만들어집니다. 그 주소가 담긴 프롬프트를 복사해 피클 채팅에 붙여넣으면
                 바로 연결돼요.
               </p>
+            </div>
+
+            <div className="rounded-xl border border-white/[0.07] bg-ink-900/40 p-4">
+              <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                <span className="label">터널 방식</span>
+                <span className="text-[10px] text-slate-500">대시보드 · 연결 탭에서 언제든 바꿀 수 있어요</span>
+              </div>
+              <TunnelModePicker
+                value={mode}
+                disabled={tunnelRunning || tunnelStatus === 'starting'}
+                onChange={(next) =>
+                  void run('tunnel-mode', () => api.configureTunnel({ mode: next }), `터널 방식: ${tunnelModeTitle(next)}`)
+                }
+              />
+              <div className="mt-3">
+                <TunnelModeFields state={state} onToast={onToast} compact />
+              </div>
             </div>
 
             <div className={`rounded-xl border p-4 ${tunnelPanel.tone}`}>
@@ -363,7 +418,7 @@ export function Onboarding({
                     <button
                       type="button"
                       className="btn-primary !py-1.5 !text-[11.5px]"
-                      disabled={!cloudflaredReady || busy === 'tunnel' || tunnelStatus === 'starting'}
+                      disabled={!modeReady || busy === 'tunnel' || tunnelStatus === 'starting'}
                       onClick={() => void run('tunnel', () => api.startTunnel())}
                     >
                       {tunnelStatus === 'starting' ? '연결 중…' : tunnelStatus === 'error' ? '다시 시도' : '터널 시작'}
@@ -413,7 +468,12 @@ export function Onboarding({
               <p className="mb-1 font-bold text-slate-200">이것만 기억하세요</p>
               <ul className="space-y-1">
                 <li>· 토큰이 담긴 프롬프트는 비밀번호와 같습니다. 아무 데나 붙여넣지 마세요.</li>
-                <li>· 터널 주소는 켤 때마다 바뀝니다. 바뀌면 새 프롬프트를 다시 복사하면 됩니다.</li>
+                <li>
+                  ·{' '}
+                  {mode === 'quick'
+                    ? '터널 주소는 켤 때마다 바뀝니다. 바뀌면 새 프롬프트를 다시 복사하면 됩니다.'
+                    : '고정 주소는 바뀌지 않습니다. 연결이 끊기면 터널만 다시 켜면 됩니다.'}
+                </li>
                 <li>· 의심스러우면 우측 상단의 <b className="text-rose-200">긴급 차단</b>으로 즉시 끊을 수 있습니다.</li>
               </ul>
             </div>

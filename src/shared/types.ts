@@ -2,6 +2,30 @@ export type ExecMode = 'off' | 'approve' | 'auto';
 
 export type TunnelStatus = 'stopped' | 'starting' | 'running' | 'error';
 
+/**
+ * 터널 방식
+ * - quick: cloudflared Quick Tunnel (주소가 매번 바뀜)
+ * - cloudflare-named: 보유 도메인의 Cloudflare Named Tunnel (터널 토큰 + 고정 주소)
+ * - tailscale-funnel: Tailscale Funnel (tailnet DNSName 으로 443 HTTPS)
+ */
+export type TunnelMode = 'quick' | 'cloudflare-named' | 'tailscale-funnel';
+
+/** PC 에 설치된 Tailscale CLI 상태 (터널 시작 전 확인용) */
+export interface TailscaleState {
+  installed: boolean;
+  path?: string;
+  version?: string;
+  /** tailscale status --json 의 BackendState */
+  backendState?: string;
+  loggedIn: boolean;
+  /** 예: pc.tailnet-xxxx.ts.net (끝 점 없이) */
+  dnsName?: string;
+  /** https://<dnsName> */
+  publicUrl?: string;
+  error?: string;
+  checkedAt?: number;
+}
+
 export type UpdateStatus =
   | 'idle'
   | 'unsupported'
@@ -78,6 +102,31 @@ export interface TunnelState {
   downloading: boolean;
   /** quic 로 붙었는지 (프로토콜 최적화 결과) */
   protocol?: string;
+  /** 현재 선택된 터널 방식 */
+  mode?: TunnelMode;
+  /** 고정 터널에서 저장해 둔 공개 주소 (Cloudflare 고정 도메인 또는 Tailscale DNSName) */
+  fixedUrl?: string;
+  /** Cloudflare 터널 토큰이 저장되어 있는지 (토큰 원문은 렌더러로 보내지 않음) */
+  tokenSaved?: boolean;
+  /** 저장된 토큰의 마스킹 표시 (앞 4·뒤 4글자만) */
+  tokenMasked?: string;
+  /** Named Tunnel 에서 --protocol http2 를 강제할지 */
+  http2?: boolean;
+  /** Tailscale CLI 상태 */
+  tailscale?: TailscaleState;
+}
+
+/** 터널 설정 변경 요청 (IPC) */
+export interface TunnelConfigureRequest {
+  mode?: TunnelMode;
+  /** Cloudflare Named Tunnel 의 고정 주소 (https://...) */
+  publicUrl?: string;
+  /** 새 Cloudflare 터널 토큰 (비우면 기존 값 유지) */
+  token?: string;
+  /** 저장된 토큰 삭제 */
+  clearToken?: boolean;
+  /** Named Tunnel 에서 HTTP/2 강제 */
+  http2?: boolean;
 }
 
 export interface ScreenCaptureState {
@@ -169,6 +218,8 @@ export const IPC = {
   execMode: 'pl:exec:mode',
   tunnelStart: 'pl:tunnel:start',
   tunnelStop: 'pl:tunnel:stop',
+  tunnelConfigure: 'pl:tunnel:configure',
+  tailscaleCheck: 'pl:tailscale:check',
   cloudflaredInstall: 'pl:cloudflared:install',
   tokenRotate: 'pl:token:rotate',
   killSwitch: 'pl:killswitch',

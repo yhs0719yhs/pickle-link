@@ -1,10 +1,12 @@
 import type { PickleLinkApi } from '../../preload/index';
 import type { AppState, ApprovalRequest, RequestLogEntry, UpdateState } from '../../shared/types';
 
+export type RunAction = (key: string, fn: () => Promise<unknown>, success?: string) => Promise<void>;
+
 function createMockState(): AppState {
   return {
     deviceName: 'DESKTOP-DEMO',
-    version: '0.2.2',
+    version: '0.2.3',
     platform: 'win32',
     server: {
       running: true,
@@ -22,6 +24,10 @@ function createMockState(): AppState {
       cloudflared: { found: true, path: 'C:\\Users\\me\\AppData\\Roaming\\PickleLink\\cloudflared\\cloudflared.exe' },
       downloading: false,
       protocol: 'quic',
+      mode: 'quick',
+      http2: false,
+      tokenSaved: false,
+      tailscale: { installed: false, loggedIn: false },
     },
     roots: [
       { id: 'r_1', path: 'C:\\Users\\me\\Documents', label: 'Documents' },
@@ -73,7 +79,7 @@ function createMockState(): AppState {
     onboardingCompleted: false,
     autoLaunch: false,
     autoLaunchDetail: '등록되지 않음',
-    update: { status: 'idle', currentVersion: '0.2.2' },
+    update: { status: 'idle', currentVersion: '0.2.3' },
   };
 }
 
@@ -89,6 +95,16 @@ function createMockApi(): PickleLinkApi {
     setDeviceName: async (name) => ({ ...state, deviceName: name }),
     startTunnel: async () => ({ ok: true, message: 'mock' }),
     stopTunnel: async () => state,
+    configureTunnel: async (request) => ({
+      ok: true,
+      message: `터널 설정을 저장했습니다. (${request.mode ?? state.tunnel.mode ?? 'quick'})`,
+    }),
+    checkTailscale: async () => ({
+      installed: false,
+      loggedIn: false,
+      checkedAt: Date.now(),
+      error: '미리보기에서는 Tailscale 상태를 확인할 수 없습니다.',
+    }),
     installCloudflared: async () => ({ ok: true, message: 'mock' }),
     rotateToken: async () => state,
     killSwitch: async () => state,
@@ -123,6 +139,36 @@ export const EXEC_OPTIONS: Array<{ mode: 'off' | 'approve' | 'auto'; title: stri
 
 export const REPO_RELEASES_URL = 'https://github.com/yhs0719yhs/pickle-link/releases';
 
+export const TUNNEL_MODE_OPTIONS: Array<{
+  mode: NonNullable<AppState['tunnel']['mode']>;
+  title: string;
+  desc: string;
+  tone: string;
+}> = [
+  {
+    mode: 'quick',
+    title: '빠른 임시 터널',
+    desc: '설정 없이 바로 켜집니다. 주소가 매번 바뀝니다.',
+    tone: 'text-mint-300',
+  },
+  {
+    mode: 'cloudflare-named',
+    title: 'Cloudflare 고정',
+    desc: '터널 토큰과 보유 도메인으로 항상 같은 주소를 씁니다.',
+    tone: 'text-sky-200',
+  },
+  {
+    mode: 'tailscale-funnel',
+    title: 'Tailscale Funnel',
+    desc: 'PC의 Tailscale tailnet 주소로 443 HTTPS를 엽니다.',
+    tone: 'text-amber-200',
+  },
+];
+
+export function tunnelModeTitle(mode: AppState['tunnel']['mode']): string {
+  return TUNNEL_MODE_OPTIONS.find((option) => option.mode === mode)?.title ?? '빠른 임시 터널';
+}
+
 /** 피클 채팅에 그대로 붙여넣는 연결 정보 프롬프트. */
 export function connectionPrompt(state: AppState): string {
   const base = state.tunnel.status === 'running' && state.tunnel.url ? state.tunnel.url : state.server.localUrl;
@@ -133,6 +179,7 @@ export function connectionPrompt(state: AppState): string {
   return [
     'PickleLink 연결 정보',
     `기기: ${state.deviceName}`,
+    `터널 방식: ${tunnelModeTitle(state.tunnel.mode)}`,
     `주소(HTTPS): ${base}`,
     `토큰: ${state.server.token || '(차단됨 — 앱에서 재발급 필요)'}`,
     `허용 폴더:\n${roots}`,

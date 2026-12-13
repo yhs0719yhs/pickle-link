@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type { ExecMode } from '../shared/types.js';
+import type { ExecMode, TunnelMode } from '../shared/types.js';
 
 export interface StoredConfig {
   version: 1;
@@ -11,6 +11,14 @@ export interface StoredConfig {
   tokenHash?: string;
   tokenSealed?: string;
   tunnelAutoStart?: boolean;
+  /** 선택한 터널 방식 (기본 quick) */
+  tunnelMode?: TunnelMode;
+  /** Cloudflare Named Tunnel 고정 주소 (https://...) */
+  tunnelPublicUrl?: string;
+  /** Cloudflare 터널 토큰 — OS 암호화(safeStorage)된 암호문만 저장, 평문 저장 금지 */
+  tunnelTokenSealed?: string;
+  /** Named Tunnel 에서 --protocol http2 강제 */
+  tunnelHttp2?: boolean;
   /** 화면 읽기(/api/screen) 허용 여부 — 기본 꺼짐 */
   screenCaptureEnabled?: boolean;
   /** 원격 마우스·키보드(/api/input/*) 허용 여부 — 기본 꺼짐 */
@@ -31,6 +39,9 @@ export function defaultConfig(homeBase: string): StoredConfig {
     roots: [path.join(homeBase, 'Documents'), path.join(homeBase, 'Desktop')].filter((p) => fs.existsSync(p)),
     execMode: 'off',
     tunnelAutoStart: false,
+    tunnelMode: 'quick',
+    tunnelPublicUrl: '',
+    tunnelHttp2: false,
     screenCaptureEnabled: false,
     screenControlEnabled: false,
     onboardingCompleted: false,
@@ -45,6 +56,10 @@ export function configPath(dir: string): string {
 
 function bool(value: unknown, fallback: boolean): boolean {
   return typeof value === 'boolean' ? value : fallback;
+}
+
+function tunnelMode(value: unknown, fallback: TunnelMode): TunnelMode {
+  return value === 'cloudflare-named' || value === 'tailscale-funnel' || value === 'quick' ? value : fallback;
 }
 
 export function readConfig(dir: string, homeBase: string): StoredConfig {
@@ -64,6 +79,10 @@ export function readConfig(dir: string, homeBase: string): StoredConfig {
       onboardingCompleted: bool(raw.onboardingCompleted, base.onboardingCompleted ?? false),
       autoLaunched: bool(raw.autoLaunched, base.autoLaunched ?? false),
       updateAutoCheck: bool(raw.updateAutoCheck, base.updateAutoCheck ?? true),
+      tunnelMode: tunnelMode(raw.tunnelMode, base.tunnelMode ?? 'quick'),
+      tunnelPublicUrl: typeof raw.tunnelPublicUrl === 'string' ? raw.tunnelPublicUrl : base.tunnelPublicUrl,
+      tunnelTokenSealed: typeof raw.tunnelTokenSealed === 'string' && raw.tunnelTokenSealed ? raw.tunnelTokenSealed : undefined,
+      tunnelHttp2: bool(raw.tunnelHttp2, base.tunnelHttp2 ?? false),
     };
   } catch {
     return defaultConfig(homeBase);

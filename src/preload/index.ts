@@ -6,7 +6,9 @@ import {
   type RequestLogEntry,
   type ApprovalRequest,
   type ScreenPreview,
+  type TailscaleState,
   type ToggleResult,
+  type TunnelConfigureRequest,
   type UpdateState,
 } from '../shared/types.js';
 
@@ -18,6 +20,9 @@ const api = {
   setDeviceName: (name: string): Promise<AppState> => ipcRenderer.invoke(IPC.setDeviceName, name),
   startTunnel: (): Promise<{ ok: boolean; message: string }> => ipcRenderer.invoke(IPC.tunnelStart),
   stopTunnel: (): Promise<AppState> => ipcRenderer.invoke(IPC.tunnelStop),
+  configureTunnel: (request: TunnelConfigureRequest): Promise<{ ok: boolean; message: string }> =>
+    ipcRenderer.invoke(IPC.tunnelConfigure, request),
+  checkTailscale: (): Promise<TailscaleState> => ipcRenderer.invoke(IPC.tailscaleCheck),
   installCloudflared: (): Promise<{ ok: boolean; message: string }> => ipcRenderer.invoke(IPC.cloudflaredInstall),
   rotateToken: (): Promise<AppState> => ipcRenderer.invoke(IPC.tokenRotate),
   killSwitch: (): Promise<AppState> => ipcRenderer.invoke(IPC.killSwitch),

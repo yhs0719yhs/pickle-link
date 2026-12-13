@@ -4,6 +4,18 @@ import fs from 'node:fs';
 import os from 'node:os';
 import { BridgeServer } from './bridge/server.js';
 import { QuickTunnel, downloadCloudflared, findCloudflared } from './cloudflared.js';
+import { NamedTunnel } from './named-tunnel.js';
+import { TailscaleTunnel, findTailscale, readTailscaleStatus } from './tailscale.js';
+import {
+  TAILSCALE_INSTALL_HINT,
+  TAILSCALE_LOGIN_HINT,
+  TunnelConfigError,
+  checkNamedTunnelPrereq,
+  maskSecret,
+  resolveTunnelDraft,
+  tunnelModeLabel,
+  type TunnelSettings,
+} from './tunnel-modes.js';
 import { readConfig, writeConfig, type StoredConfig } from './config.js';
 import { assertRootAllowed, PathGuardError } from './security/paths.js';
 import { hashToken } from './security/token.js';
@@ -23,7 +35,10 @@ import {
   type OverlayPayload,
   type RequestLogEntry,
   type ScreenPreview,
+  type TailscaleState,
   type ToggleResult,
+  type TunnelConfigureRequest,
+  type TunnelMode,
   type TunnelState,
   type UpdateState,
 } from '../shared/types.js';
@@ -45,7 +60,10 @@ let ipcRegistered = false;
 /** 앱이 준비되기 전에 "창을 열어 달라"는 요청(두 번째 실행·업데이트 후 재실행)이 왔는지 */
 let pendingShow = false;
 
-const tunnel = new QuickTunnel();
+const quickTunnel = new QuickTunnel();
+const namedTunnel = new NamedTunnel();
+const tailscaleTunnel = new TailscaleTunnel();
+let tailscaleState: TailscaleState = { installed: false, loggedIn: false };
 const logs: RequestLogEntry[] = [];
 const pendingApprovals: ApprovalRequest[] = [];
 let approvalWaiters = new Map<string, (approved: boolean) => void>();
@@ -54,6 +72,7 @@ let tunnelState: TunnelState = {
   url: '',
   cloudflared: { found: false },
   downloading: false,
+  mode: 'quick',
 };
 let updateState: UpdateState = { status: 'idle', currentVersion: APP_VERSION };
 let bridge: BridgeServer;
@@ -114,6 +133,7 @@ function displayGeometries(): DisplayGeometry[] {
 }
 
 function buildState(): AppState {
+  const mode: TunnelMode = config.tunnelMode ?? 'quick';
   return {
     deviceName: config.deviceName || os.hostname(),
     version: APP_VERSION,
@@ -128,7 +148,18 @@ function buildState(): AppState {
       uptimeSeconds: bridge?.uptimeSeconds ?? 0,
       persistentShell: bridge?.persistentShell ?? false,
     },
-    tunnel: tunnelState,
+    tunnel: {
+      ...tunnelState,
+      mode,
+      fixedUrl:
+        mode === 'tailscale-funnel'
+          ? tunnelState.fixedUrl || tailscaleState.publicUrl
+          : config.tunnelPublicUrl || undefined,
+      tokenSaved: Boolean(config.tunnelTokenSealed),
+      tokenMasked: storedTunnelTokenMask(),
+      http2: config.tunnelHttp2 === true,
+      tailscale: tailscaleState,
+    },
     roots: bridge?.rootList ?? [],
     execMode: config.execMode,
     logs: [...logs],
@@ -171,6 +202,23 @@ function logEntry(entry: RequestLogEntry): void {
 function setTunnelState(patch: Partial<TunnelState>): void {
   tunnelState = { ...tunnelState, ...patch };
   pushState();
+}
+
+function storedTunnelTokenMask(): string | undefined {
+  const token = decryptToken(config.tunnelTokenSealed);
+  return token ? maskSecret(token) : undefined;
+}
+
+function tunnelSettings(): TunnelSettings {
+  return {
+    mode: config.tunnelMode ?? 'quick',
+    publicUrl: config.tunnelPublicUrl ?? '',
+    http2: config.tunnelHttp2 === true,
+  };
+}
+
+function activeTunnelRunning(): boolean {
+  return quickTunnel.running || namedTunnel.running || tailscaleTunnel.running;
 }
 
 /** 실제 로그인 항목(레지스트리)을 다시 읽어 상태를 갱신합니다. */
@@ -259,28 +307,42 @@ function droplet(payload: Omit<OverlayPayload, 'token'>): void {
 
 async function startTunnel(): Promise<{ ok: boolean; message: string }> {
   if (!bridge?.isRunning) return { ok: false, message: '로컬 서버가 아직 시작되지 않았습니다.' };
-  if (tunnel.running) return { ok: true, message: '이미 실행 중입니다.' };
+  if (activeTunnelRunning()) return { ok: true, message: '이미 실행 중입니다.' };
 
-  let binary = findCloudflared({ extraDirs: [path.join(dataDir, 'cloudflared')] });
+  const mode: TunnelMode = config.tunnelMode ?? 'quick';
+  setTunnelState({ status: 'starting', error: undefined, url: '', mode, progress: undefined });
+  if (mode === 'cloudflare-named') return startNamedTunnel();
+  if (mode === 'tailscale-funnel') return startTailscaleTunnel();
+  return startQuickTunnel();
+}
+
+/** 기본값: cloudflared Quick Tunnel (주소가 매번 바뀝니다). */
+function startQuickTunnel(): { ok: boolean; message: string } {
+  const binary = findCloudflared({ extraDirs: [path.join(dataDir, 'cloudflared')] });
   if (!binary.found || !binary.path) {
     setTunnelState({ status: 'error', error: 'cloudflared가 설치되어 있지 않습니다. "cloudflared 설치"를 먼저 눌러 주세요.' });
     return { ok: false, message: 'cloudflared가 필요합니다.' };
   }
-  setTunnelState({ status: 'starting', error: undefined, cloudflared: { found: true, path: binary.path, source: binary.source } });
-  tunnel.start(
+  setTunnelState({
+    status: 'starting',
+    error: undefined,
+    cloudflared: { found: true, path: binary.path, source: binary.source },
+    mode: 'quick',
+  });
+  quickTunnel.start(
     binary.path,
     bridge.localUrl,
     {
       onUrl: (url) => {
         bridge.setPublicUrl(url);
-        setTunnelState({ status: 'running', url, error: undefined, protocol: tunnel.protocol });
+        setTunnelState({ status: 'running', url, error: undefined, protocol: quickTunnel.protocol });
       },
       onLine: (line) => console.log('[cloudflared]', line),
       onProtocol: (protocol) => setTunnelState({ protocol }),
       onUrlLost: (reason) => {
         // QUIC 폴백 등으로 기존 주소가 무효가 되면 로컬 주소로 되돌리고 다시 연결 중임을 알린다.
         bridge.setPublicUrl('');
-        setTunnelState({ status: 'starting', url: '', error: undefined, protocol: tunnel.protocol });
+        setTunnelState({ status: 'starting', url: '', error: undefined, protocol: quickTunnel.protocol });
         console.log('[cloudflared]', reason);
       },
       onExit: (code, error) => {
@@ -300,11 +362,164 @@ async function startTunnel(): Promise<{ ok: boolean; message: string }> {
   return { ok: true, message: '터널을 시작하는 중입니다.' };
 }
 
+/** Cloudflare Named Tunnel: 저장한 터널 토큰 + 고정 주소로 같은 HTTPS 주소를 계속 씁니다. */
+async function startNamedTunnel(): Promise<{ ok: boolean; message: string }> {
+  const settings = tunnelSettings();
+  const token = decryptToken(config.tunnelTokenSealed);
+  const prereq = checkNamedTunnelPrereq(settings, Boolean(token));
+  if (!prereq.ok || !prereq.publicUrl || !token) {
+    const message = prereq.message ?? '고정 터널 설정을 확인해 주세요.';
+    setTunnelState({ status: 'error', url: '', error: message });
+    return { ok: false, message };
+  }
+
+  const binary = findCloudflared({ extraDirs: [path.join(dataDir, 'cloudflared')] });
+  if (!binary.found || !binary.path) {
+    const message = 'cloudflared가 설치되어 있지 않습니다. "cloudflared 설치"를 먼저 눌러 주세요.';
+    setTunnelState({ status: 'error', url: '', error: message });
+    return { ok: false, message };
+  }
+
+  const publicUrl = prereq.publicUrl;
+  const protocol = settings.http2 ? 'http2' : 'auto';
+  setTunnelState({
+    status: 'starting',
+    error: undefined,
+    url: '',
+    protocol,
+    fixedUrl: publicUrl,
+    cloudflared: { found: true, path: binary.path, source: binary.source },
+  });
+
+  namedTunnel.start(
+    binary.path,
+    { token, publicUrl, protocol, connectTimeoutMs: 30_000 },
+    {
+      onConnected: (url) => {
+        bridge.setPublicUrl(url);
+        setTunnelState({ status: 'running', url, error: undefined, protocol, fixedUrl: url });
+      },
+      onLine: (line) => console.log('[cloudflared:named]', line),
+      onExit: (code, error) => {
+        if (tunnelState.status === 'running' || tunnelState.status === 'starting') {
+          bridge.setPublicUrl('');
+          setTunnelState({
+            status: code === 0 ? 'stopped' : 'error',
+            url: '',
+            error: error ?? (code === 0 ? undefined : `cloudflared가 종료되었습니다 (code ${code}).`),
+          });
+        }
+      },
+      onTimeout: (detail) => {
+        bridge.setPublicUrl('');
+        void namedTunnel.stop();
+        setTunnelState({
+          status: 'error',
+          url: '',
+          error: `고정 터널 연결을 확인하지 못했습니다. 터널 토큰·고정 주소와 Cloudflare 터널 상태를 확인해 주세요. ${detail}`,
+        });
+      },
+    },
+  );
+  return { ok: true, message: 'Cloudflare 고정 터널을 연결하는 중입니다.' };
+}
+
+/** Tailscale Funnel: tailnet DNSName 으로 443 HTTPS 주소를 엽니다. */
+async function startTailscaleTunnel(): Promise<{ ok: boolean; message: string }> {
+  const found = findTailscale();
+  if (!found.found || !found.path) {
+    const message = `Tailscale이 설치되어 있지 않습니다. "${TAILSCALE_INSTALL_HINT}" 로 설치한 뒤 다시 시도해 주세요.`;
+    tailscaleState = { installed: false, loggedIn: false, checkedAt: Date.now(), error: message };
+    setTunnelState({ status: 'error', url: '', error: message, tailscale: tailscaleState });
+    return { ok: false, message: 'Tailscale이 필요합니다.' };
+  }
+
+  const status = await readTailscaleStatus(found.path);
+  tailscaleState = status;
+  setTunnelState({ tailscale: status });
+  if (!status.loggedIn) {
+    const message =
+      status.error ??
+      `Tailscale에 로그인되어 있지 않습니다. 터미널에서 "${TAILSCALE_LOGIN_HINT}" 를 실행하거나 Tailscale 앱에서 로그인해 주세요.`;
+    setTunnelState({ status: 'error', url: '', error: message });
+    return { ok: false, message };
+  }
+
+  const result = await tailscaleTunnel.start(found.path, bridge.port, {
+    onLine: (line) => console.log('[tailscale]', line),
+  }, { status });
+  if (!result.ok || !result.url) {
+    const message = result.error ?? 'Tailscale Funnel을 열지 못했습니다.';
+    setTunnelState({ status: 'error', url: '', error: message });
+    return { ok: false, message };
+  }
+
+  bridge.setPublicUrl(result.url);
+  tailscaleState = { ...status, publicUrl: result.url };
+  setTunnelState({
+    status: 'running',
+    url: result.url,
+    error: undefined,
+    protocol: 'funnel',
+    fixedUrl: result.url,
+    tailscale: tailscaleState,
+  });
+  return { ok: true, message: `Tailscale Funnel이 열렸습니다: ${result.url}` };
+}
+
 async function stopTunnel(): Promise<void> {
-  await tunnel.stop();
+  await Promise.all([quickTunnel.stop(), namedTunnel.stop(), tailscaleTunnel.stop()]);
   bridge.setPublicUrl('');
-  if (tunnelState.status !== 'error') setTunnelState({ status: 'stopped', url: '', error: undefined, protocol: undefined });
-  else setTunnelState({ status: 'stopped', url: '', protocol: undefined });
+  setTunnelState({ status: 'stopped', url: '', error: undefined, protocol: undefined });
+}
+
+/** 터널 방식·토큰·고정 주소를 저장합니다. 토큰은 OS 암호화(safeStorage)로만 저장합니다. */
+async function configureTunnel(draft: TunnelConfigureRequest): Promise<{ ok: boolean; message: string }> {
+  try {
+    const resolved = resolveTunnelDraft(tunnelSettings(), draft ?? {});
+    const modeChanged = resolved.settings.mode !== (config.tunnelMode ?? 'quick');
+    if (resolved.token) {
+      const sealed = encryptToken(resolved.token);
+      if (!sealed) {
+        return { ok: false, message: '토큰을 OS 암호화로 저장하지 못했습니다. 이 환경에서는 터널 토큰을 저장할 수 없습니다.' };
+      }
+      config.tunnelTokenSealed = sealed;
+    } else if (resolved.clearToken) {
+      config.tunnelTokenSealed = undefined;
+    }
+    config.tunnelMode = resolved.settings.mode;
+    config.tunnelPublicUrl = resolved.settings.publicUrl;
+    config.tunnelHttp2 = resolved.settings.http2;
+    saveConfig();
+    if (modeChanged && activeTunnelRunning()) await stopTunnel();
+    pushState();
+    return { ok: true, message: '터널 설정을 저장했습니다.' };
+  } catch (error) {
+    const message =
+      error instanceof TunnelConfigError
+        ? error.message
+        : error instanceof Error
+          ? error.message
+          : '터널 설정을 저장하지 못했습니다.';
+    return { ok: false, message };
+  }
+}
+
+/** Tailscale CLI 설치·로그인 상태를 확인해 상태 배지에 반영합니다. */
+async function checkTailscale(): Promise<TailscaleState> {
+  const found = findTailscale();
+  if (!found.found || !found.path) {
+    tailscaleState = {
+      installed: false,
+      loggedIn: false,
+      checkedAt: Date.now(),
+      error: `Tailscale이 설치되어 있지 않습니다. "${TAILSCALE_INSTALL_HINT}"`,
+    };
+  } else {
+    tailscaleState = await readTailscaleStatus(found.path);
+  }
+  setTunnelState({ tailscale: tailscaleState });
+  return tailscaleState;
 }
 
 async function installCloudflared(): Promise<{ ok: boolean; message: string }> {
@@ -439,6 +654,8 @@ function registerIpc(): void {
     await stopTunnel();
     return buildState();
   });
+  ipcMain.handle(IPC.tunnelConfigure, (_e, draft: TunnelConfigureRequest) => configureTunnel(draft ?? {}));
+  ipcMain.handle(IPC.tailscaleCheck, () => checkTailscale());
   ipcMain.handle(IPC.cloudflaredInstall, () => installCloudflared());
 
   ipcMain.handle(IPC.tokenRotate, async () => {
@@ -541,7 +758,7 @@ function rebuildTrayMenu(): void {
       { type: 'separator' },
       running
         ? { label: '터널 중지', click: () => void stopTunnel() }
-        : { label: '터널 시작', click: () => void startTunnel() },
+        : { label: `터널 시작 (${tunnelModeLabel(config.tunnelMode ?? 'quick')})`, click: () => void startTunnel() },
       {
         label: config.screenCaptureEnabled ? '화면 읽기 끄기' : '화면 읽기 켜기',
         click: () => setScreenCapture(config.screenCaptureEnabled !== true),
@@ -742,6 +959,9 @@ async function bootstrap(): Promise<void> {
   const cloudflared = findCloudflared({ extraDirs: [path.join(dataDir, 'cloudflared')] });
   tunnelState = { ...tunnelState, cloudflared: { found: cloudflared.found, path: cloudflared.path, source: cloudflared.source } };
 
+  const tailscale = findTailscale();
+  tailscaleState = { installed: tailscale.found, path: tailscale.path, loggedIn: false };
+
   bridge = new BridgeServer({
     port: config.port,
     roots: config.roots,
@@ -840,6 +1060,9 @@ async function bootstrap(): Promise<void> {
 
   if (config.tunnelAutoStart) {
     void startTunnel();
+  } else if (config.tunnelMode === 'tailscale-funnel') {
+    // Tailscale 방식이면 로그인·DNS 상태를 미리 읽어 배지에 보여줍니다.
+    void checkTailscale();
   }
 }
 
@@ -897,7 +1120,9 @@ app.on('window-all-closed', () => {
 });
 
 app.on('will-quit', () => {
-  void tunnel.stop();
+  void quickTunnel.stop();
+  void namedTunnel.stop();
+  void tailscaleTunnel.stop();
   void bridge?.stop();
   inputHooks?.dispose();
   overlay?.destroy();

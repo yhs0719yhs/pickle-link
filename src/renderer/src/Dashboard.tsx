@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { AppState, RequestLogEntry, ScreenPreview } from '../../shared/types';
-import { api, connectionPrompt, EXEC_OPTIONS, REPO_RELEASES_URL } from './api';
+import { api, connectionPrompt, EXEC_OPTIONS, REPO_RELEASES_URL, tunnelModeTitle } from './api';
+import { TunnelModeFields, TunnelModePicker } from './tunnel-ui';
 import {
   Badge,
   Card,
@@ -170,27 +171,62 @@ function UpdatePanel({ state, run, busy }: { state: AppState; run: RunAction; bu
 
 type RunAction = (key: string, fn: () => Promise<unknown>, success?: string) => Promise<void>;
 
-function TunnelPanel({ state, run, busy }: { state: AppState; run: RunAction; busy: string | null }) {
+function TunnelPanel({
+  state,
+  run,
+  busy,
+  onToast,
+}: {
+  state: AppState;
+  run: RunAction;
+  busy: string | null;
+  onToast: (message: string) => void;
+}) {
   const tunnel = state.tunnel;
+  const mode = tunnel.mode ?? 'quick';
   const running = tunnel.status === 'running' && Boolean(tunnel.url);
+  const starting = tunnel.status === 'starting';
   const statusLabel = running
     ? '터널 연결됨'
-    : tunnel.status === 'starting'
+    : starting
       ? '터널 여는 중'
       : tunnel.status === 'error'
         ? '터널 오류'
         : '터널 꺼짐';
+  const needsCloudflared = mode !== 'tailscale-funnel';
+  const canStart =
+    mode === 'quick'
+      ? tunnel.cloudflared.found
+      : mode === 'cloudflare-named'
+        ? Boolean(tunnel.tokenSaved && tunnel.fixedUrl)
+        : true;
 
   return (
-    <Card title="Cloudflare 터널" subtitle="공유기 설정 없이 이 PC를 HTTPS 주소로 엽니다.">
+    <Card
+      title="터널"
+      subtitle="이 PC를 밖에 여는 방식을 고르고, 주소를 관리합니다."
+      action={<Badge tone="neutral">{tunnelModeTitle(mode)}</Badge>}
+    >
       <div className="space-y-3">
+        <TunnelModePicker
+          value={mode}
+          disabled={running || starting}
+          onChange={(next) =>
+            void run('tunnel-mode', () => api.configureTunnel({ mode: next }), `터널 방식: ${tunnelModeTitle(next)}`)
+          }
+        />
+
+        <div className="rounded-xl border border-white/[0.06] bg-ink-900/40 p-3">
+          <TunnelModeFields state={state} onToast={onToast} compact />
+        </div>
+
         <div className="flex items-center justify-between rounded-xl border border-white/[0.06] bg-ink-900/60 px-3 py-2.5">
           <div className="flex items-center gap-2">
             <span
               className={`h-2 w-2 rounded-full ${
                 running
                   ? 'bg-mint-400'
-                  : tunnel.status === 'starting'
+                  : starting
                     ? 'animate-pulseSoft bg-amber-300'
                     : tunnel.status === 'error'
                       ? 'bg-rose-400'
@@ -198,10 +234,14 @@ function TunnelPanel({ state, run, busy }: { state: AppState; run: RunAction; bu
               }`}
             />
             <span className="text-xs font-semibold text-slate-200">{statusLabel}</span>
-            {running && tunnel.protocol && <span className="text-[10.5px] text-slate-500">프로토콜 {tunnel.protocol}</span>}
+            {running && tunnel.protocol && (
+              <span className="text-[10.5px] text-slate-500">
+                {mode === 'tailscale-funnel' ? 'Funnel' : `프로토콜 ${tunnel.protocol}`}
+              </span>
+            )}
           </div>
           <span className="text-[10.5px] text-slate-500">
-            {tunnel.cloudflared.found ? 'cloudflared 준비됨' : 'cloudflared 없음'}
+            {needsCloudflared ? (tunnel.cloudflared.found ? 'cloudflared 준비됨' : 'cloudflared 없음') : 'Tailscale CLI'}
           </span>
         </div>
 
@@ -212,13 +252,21 @@ function TunnelPanel({ state, run, busy }: { state: AppState; run: RunAction; bu
           </div>
         )}
 
+        {!running && mode === 'cloudflare-named' && tunnel.fixedUrl && (
+          <div className="rounded-xl border border-white/[0.06] bg-ink-900/60 p-3">
+            <div className="label mb-1">저장된 고정 주소</div>
+            <code className="mono break-all text-slate-300">{tunnel.fixedUrl}</code>
+            <p className="mt-1 text-[10px] text-slate-600">터널을 시작하면 이 주소가 활성화됩니다.</p>
+          </div>
+        )}
+
         {tunnel.error && (
           <p className="rounded-lg border border-rose-500/30 bg-rose-500/[0.07] px-3 py-2 text-[11px] leading-relaxed text-rose-200">
             {tunnel.error}
           </p>
         )}
 
-        {!tunnel.cloudflared.found && (
+        {needsCloudflared && !tunnel.cloudflared.found && (
           <button
             type="button"
             className="btn-ghost w-full !text-xs"
@@ -230,7 +278,7 @@ function TunnelPanel({ state, run, busy }: { state: AppState; run: RunAction; bu
         )}
 
         <div className="flex gap-2">
-          {tunnel.status === 'running' || tunnel.status === 'starting' ? (
+          {running || starting ? (
             <button
               type="button"
               className="btn-ghost flex-1 !text-xs"
@@ -243,10 +291,10 @@ function TunnelPanel({ state, run, busy }: { state: AppState; run: RunAction; bu
             <button
               type="button"
               className="btn-primary flex-1 !text-xs"
-              disabled={busy === 'tunnel' || tunnel.downloading}
+              disabled={!canStart || busy === 'tunnel' || tunnel.downloading}
               onClick={() => void run('tunnel', () => api.startTunnel())}
             >
-              {tunnel.status === 'error' ? '다시 시도' : '터널 시작'}
+              {tunnel.status === 'error' ? '다시 시도' : `터널 시작 (${tunnelModeTitle(mode)})`}
             </button>
           )}
         </div>
@@ -331,6 +379,8 @@ export function Dashboard({ state, onToast }: { state: AppState; onToast: (messa
 
   const blocked = state.server.token.length === 0;
   const publicUrl = state.tunnel.status === 'running' ? state.tunnel.url : '';
+  const fixedUrl = state.tunnel.fixedUrl ?? '';
+  const tunnelMode = state.tunnel.mode ?? 'quick';
   const baseUrl = publicUrl || state.server.localUrl;
   const maskedToken = state.server.token
     ? `${state.server.token.slice(0, 6)}${'•'.repeat(22)}${state.server.token.slice(-4)}`
@@ -459,6 +509,9 @@ export function Dashboard({ state, onToast }: { state: AppState; onToast: (messa
                           화면 읽기 {state.screenCapture.enabled ? '켜짐' : '꺼짐'}
                         </Badge>
                         <Badge tone="neutral">공유 폴더 {state.roots.length}</Badge>
+                        <Badge tone={state.tunnel.status === 'running' ? 'mint' : 'neutral'}>
+                          {tunnelModeTitle(tunnelMode)}
+                        </Badge>
                       </div>
                     </div>
                   </div>
@@ -472,7 +525,14 @@ export function Dashboard({ state, onToast }: { state: AppState; onToast: (messa
                         )}
                       </div>
                       <code className={`mono block truncate ${publicUrl ? 'text-mint-300' : 'text-slate-500'}`}>
-                        {publicUrl || '터널을 시작하면 https://….trycloudflare.com 주소가 생깁니다'}
+                        {publicUrl ||
+                          (tunnelMode === 'cloudflare-named'
+                            ? fixedUrl
+                              ? `${fixedUrl} (터널 시작 후 활성화)`
+                              : '고정 주소를 입력하고 저장하세요'
+                            : tunnelMode === 'tailscale-funnel'
+                              ? 'Tailscale 상태를 확인한 뒤 터널을 시작하세요'
+                              : '터널을 시작하면 https://….trycloudflare.com 주소가 생깁니다')}
                       </code>
                       <p className="mt-1 text-[10px] text-slate-600">로컬 {state.server.localUrl || '—'}</p>
                     </div>
@@ -546,7 +606,7 @@ export function Dashboard({ state, onToast }: { state: AppState; onToast: (messa
               </div>
 
               <div className="flex flex-col gap-4">
-                <TunnelPanel state={state} run={run} busy={busy} />
+                <TunnelPanel state={state} run={run} busy={busy} onToast={onToast} />
                 <UpdatePanel state={state} run={run} busy={busy} />
               </div>
             </div>
@@ -792,6 +852,7 @@ export function Dashboard({ state, onToast }: { state: AppState; onToast: (messa
 
           {tab === 'settings' && (
             <div className="grid gap-4 lg:grid-cols-[1.35fr_1fr]">
+              <div className="flex flex-col gap-4">
               <Card title="시작 동작" subtitle="창을 닫아도 트레이에서 모든 작업이 계속됩니다.">
                 <div className="space-y-2">
                   <Toggle
@@ -835,6 +896,24 @@ export function Dashboard({ state, onToast }: { state: AppState; onToast: (messa
                   </button>
                 </div>
               </Card>
+
+              <Card
+                title="터널 방식"
+                subtitle="빠른 임시 · Cloudflare 고정 · Tailscale Funnel 중에서 고르고 토큰·주소를 수정합니다."
+                action={<Badge tone="neutral">{tunnelModeTitle(tunnelMode)}</Badge>}
+              >
+                <div className="space-y-3">
+                  <TunnelModePicker
+                    value={tunnelMode}
+                    disabled={state.tunnel.status === 'running' || state.tunnel.status === 'starting'}
+                    onChange={(next) =>
+                      void run('tunnel-mode', () => api.configureTunnel({ mode: next }), `터널 방식: ${tunnelModeTitle(next)}`)
+                    }
+                  />
+                  <TunnelModeFields state={state} onToast={onToast} />
+                </div>
+              </Card>
+              </div>
 
               <div className="flex flex-col gap-4">
                 <Card title="앱 정보">
