@@ -9,6 +9,7 @@ export function App() {
   const [state, setState] = useState<AppState | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const toastTimer = useRef<number | undefined>(undefined);
+  const tailscaleSynced = useRef(false);
 
   const showToast = useCallback((message: string) => {
     setToast(message);
@@ -18,9 +19,23 @@ export function App() {
 
   useEffect(() => {
     let alive = true;
-    void api.getState().then((s) => {
-      if (alive) setState(s);
-    });
+    void (async () => {
+      const first = await api.getState();
+      if (!alive) return;
+      setState(first);
+      // 앱을 켠 직후에는 Tailscale 서비스가 준비 중이라 상태가 미로그인으로 보일 수 있습니다.
+      // 화면이 한 번 직접 최신 상태를 물어 "상태 새로고침" 없이도 바로 로그인됨으로 맞춥니다.
+      const tailscale = first.tunnel?.tailscale;
+      // 로그인·설치가 진행 중일 때는 그 작업이 상태를 직접 갱신합니다.
+      if (!tailscaleSynced.current && tailscale?.installed && !tailscale.loggedIn && !tailscale.busy) {
+        tailscaleSynced.current = true;
+        try {
+          await api.checkTailscale();
+        } catch {
+          /* 확인 실패는 화면 상태로만 보여줍니다. */
+        }
+      }
+    })();
     const offState = api.onStateUpdate((s) => {
       setState(s);
     });

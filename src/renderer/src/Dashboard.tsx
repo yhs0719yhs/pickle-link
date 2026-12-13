@@ -196,6 +196,7 @@ function TunnelPanel({
   const needsCloudflared = mode !== 'tailscale-funnel';
   const tailscale = tunnel.tailscale;
   const tailscaleReady = Boolean(tailscale?.installed && tailscale?.loggedIn);
+  const tailscaleChecking = tailscale?.installed === true && !tailscaleReady && tailscale?.checking === true && !tailscale?.busy;
   const canStart =
     mode === 'quick'
       ? tunnel.cloudflared.found
@@ -207,7 +208,16 @@ function TunnelPanel({
     <Card
       title="터널"
       subtitle="이 PC를 밖에 여는 방식을 고르고, 주소를 관리합니다."
-      action={<Badge tone="neutral">{tunnelModeTitle(mode)}</Badge>}
+      action={
+        <div className="flex shrink-0 items-center gap-1.5">
+          {state.autoStartTunnel && (
+            <Badge tone="mint" dot>
+              자동 시작
+            </Badge>
+          )}
+          <Badge tone="neutral">{tunnelModeTitle(mode)}</Badge>
+        </div>
+      }
     >
       <div className="space-y-3">
         <TunnelModePicker
@@ -249,9 +259,11 @@ function TunnelPanel({
                 : 'cloudflared 없음'
               : tailscaleReady
                 ? 'Tailscale 로그인됨'
-                : tailscale?.installed
-                  ? 'Tailscale 로그인 필요'
-                  : 'Tailscale 없음'}
+                : tailscaleChecking
+                  ? 'Tailscale 확인 중…'
+                  : tailscale?.installed
+                    ? 'Tailscale 로그인 필요'
+                    : 'Tailscale 없음'}
           </span>
         </div>
 
@@ -273,6 +285,12 @@ function TunnelPanel({
         {tunnel.error && (
           <p className="rounded-lg border border-rose-500/30 bg-rose-500/[0.07] px-3 py-2 text-[11px] leading-relaxed text-rose-200">
             {tunnel.error}
+          </p>
+        )}
+
+        {tunnel.notice && (
+          <p className="rounded-lg border border-sky-400/30 bg-sky-400/[0.06] px-3 py-2 text-[10.5px] leading-relaxed text-sky-100">
+            {tunnel.notice}
           </p>
         )}
 
@@ -418,6 +436,15 @@ export function Dashboard({ state, onToast }: { state: AppState; onToast: (messa
       : '주소를 피클에게 전달하려면 터널을 먼저 시작하세요.';
 
   const activeTab = TABS.find((t) => t.id === tab) ?? TABS[0]!;
+
+  /** 자동 시작이 실제로 동작하려면 필요한 준비물 안내 (없으면 null) */
+  const autoStartHint = !state.tunnel.cloudflared.found && tunnelMode !== 'tailscale-funnel'
+    ? 'cloudflared가 없어 터널은 자동으로 켜지지 않습니다. 연결 탭에서 "cloudflared 설치"를 먼저 눌러 주세요.'
+    : tunnelMode === 'cloudflare-named' && !state.tunnel.tokenSaved
+      ? 'Cloudflare 터널 토큰을 저장해야 자동으로 켜집니다.'
+      : tunnelMode === 'tailscale-funnel' && !state.tunnel.tailscale?.loggedIn && state.tunnel.tailscale?.checking !== true
+        ? 'Tailscale 로그인을 마치면 자동 시작이 동작합니다.'
+        : null;
 
   const nav = (
     <>
@@ -886,6 +913,17 @@ export function Dashboard({ state, onToast }: { state: AppState; onToast: (messa
                   ) : (
                     <p className="break-all px-1 font-mono text-[10.5px] leading-relaxed text-slate-500">
                       {state.autoLaunchDetail ?? '등록되지 않음'}
+                    </p>
+                  )}
+                  <Toggle
+                    checked={state.autoStartTunnel}
+                    onChange={(next) => void run('tunnel-autostart', () => api.setAutoStartTunnel(next))}
+                    label="앱 실행 시 터널 자동 시작"
+                    description={`PickleLink가 켜지면 ${tunnelModeTitle(tunnelMode)} 터널까지 바로 엽니다. 지금 켜면 터널도 한 번 함께 시작합니다.`}
+                  />
+                  {state.autoStartTunnel && autoStartHint && (
+                    <p className="rounded-lg border border-amber-400/30 bg-amber-400/[0.06] px-2.5 py-1.5 text-[10.5px] leading-relaxed text-amber-100">
+                      {autoStartHint}
                     </p>
                   )}
                   <div className="flex items-center gap-2 rounded-xl border border-white/[0.06] bg-ink-900/60 px-3 py-2.5">

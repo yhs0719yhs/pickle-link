@@ -10,6 +10,9 @@ export interface StoredConfig {
   execMode: ExecMode;
   tokenHash?: string;
   tokenSealed?: string;
+  /** 앱을 실행할 때 선택된 방식으로 터널까지 자동 시작 */
+  autoStartTunnel?: boolean;
+  /** v0.2.4 이하의 같은 설정 이름 — 읽을 때 autoStartTunnel 로 옮깁니다 */
   tunnelAutoStart?: boolean;
   /** 선택한 터널 방식 (기본 quick) */
   tunnelMode?: TunnelMode;
@@ -38,7 +41,7 @@ export function defaultConfig(homeBase: string): StoredConfig {
     port: 4587,
     roots: [path.join(homeBase, 'Documents'), path.join(homeBase, 'Desktop')].filter((p) => fs.existsSync(p)),
     execMode: 'off',
-    tunnelAutoStart: false,
+    autoStartTunnel: false,
     tunnelMode: 'quick',
     tunnelPublicUrl: '',
     tunnelHttp2: false,
@@ -79,6 +82,9 @@ export function readConfig(dir: string, homeBase: string): StoredConfig {
       onboardingCompleted: bool(raw.onboardingCompleted, base.onboardingCompleted ?? false),
       autoLaunched: bool(raw.autoLaunched, base.autoLaunched ?? false),
       updateAutoCheck: bool(raw.updateAutoCheck, base.updateAutoCheck ?? true),
+      autoStartTunnel: bool(raw.autoStartTunnel, bool(raw.tunnelAutoStart, base.autoStartTunnel ?? false)),
+      // 구버전 이름은 위에서 옮겼으니 저장 파일에서는 지웁니다.
+      tunnelAutoStart: undefined,
       tunnelMode: tunnelMode(raw.tunnelMode, base.tunnelMode ?? 'quick'),
       tunnelPublicUrl: typeof raw.tunnelPublicUrl === 'string' ? raw.tunnelPublicUrl : base.tunnelPublicUrl,
       tunnelTokenSealed: typeof raw.tunnelTokenSealed === 'string' && raw.tunnelTokenSealed ? raw.tunnelTokenSealed : undefined,

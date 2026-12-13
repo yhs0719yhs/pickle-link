@@ -23,6 +23,7 @@ const api = {
   stopTunnel: (): Promise<AppState> => ipcRenderer.invoke(IPC.tunnelStop),
   configureTunnel: (request: TunnelConfigureRequest): Promise<{ ok: boolean; message: string }> =>
     ipcRenderer.invoke(IPC.tunnelConfigure, request),
+  setAutoStartTunnel: (enabled: boolean): Promise<ToggleResult> => ipcRenderer.invoke(IPC.tunnelAutoStart, enabled),
   checkTailscale: (): Promise<TailscaleState> => ipcRenderer.invoke(IPC.tailscaleCheck),
   installTailscale: (): Promise<TailscaleSetupResult> => ipcRenderer.invoke(IPC.tailscaleInstall),
   loginTailscale: (): Promise<TailscaleSetupResult> => ipcRenderer.invoke(IPC.tailscaleLogin),

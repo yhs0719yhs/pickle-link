@@ -24,6 +24,8 @@ export interface TailscaleState {
   publicUrl?: string;
   error?: string;
   checkedAt?: number;
+  /** 지금 상태를 읽는 중인지 (앱을 켠 직후 "로그인 안 됨"으로 잘못 보이지 않게) */
+  checking?: boolean;
   /** 지금 실행 중인 원클릭 작업 (없으면 대기) */
   busy?: 'install' | 'login';
   /** 마지막 진행 줄 (winget·tailscale 출력) */
@@ -134,6 +136,8 @@ export interface TunnelState {
   http2?: boolean;
   /** Tailscale CLI 상태 */
   tailscale?: TailscaleState;
+  /** 자동 시작이 준비물 부족으로 건너뛴 이유 등, 오류가 아닌 안내 */
+  notice?: string;
 }
 
 /** 터널 설정 변경 요청 (IPC) */
@@ -181,6 +185,8 @@ export interface AppState {
   screenCapture: ScreenCaptureState;
   screenControl: ScreenControlState;
   onboardingCompleted: boolean;
+  /** 앱을 실행할 때 선택된 방식으로 터널까지 자동 시작 */
+  autoStartTunnel: boolean;
   autoLaunch: boolean;
   /** 자동 시작 등록 실제 상태 설명 (레지스트리 경로 등) */
   autoLaunchDetail?: string;
@@ -239,6 +245,7 @@ export const IPC = {
   tunnelStart: 'pl:tunnel:start',
   tunnelStop: 'pl:tunnel:stop',
   tunnelConfigure: 'pl:tunnel:configure',
+  tunnelAutoStart: 'pl:tunnel:autostart',
   tailscaleCheck: 'pl:tailscale:check',
   tailscaleInstall: 'pl:tailscale:install',
   tailscaleLogin: 'pl:tailscale:login',

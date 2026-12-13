@@ -7,6 +7,8 @@ import { QuickTunnel, downloadCloudflared, findCloudflared } from './cloudflared
 import { NamedTunnel } from './named-tunnel.js';
 import { TailscaleTunnel, findTailscale, readTailscaleStatus, runTailscaleCommand } from './tailscale.js';
 import { TailscaleSetupRunner, waitForTailscaleRunning } from './tailscale-setup.js';
+import { watchTailscaleStatus } from './tailscale-watch.js';
+import { planAutoStart, tailscaleAutoStartNotice } from './tunnel-autostart.js';
 import { extractTailscaleAuthUrl, tailscaleDownloadUrl } from '../shared/tailscale.js';
 import {
   TAILSCALE_INSTALL_HINT,
@@ -68,6 +70,8 @@ const tailscaleSetup = new TailscaleSetupRunner();
 const namedTunnel = new NamedTunnel();
 const tailscaleTunnel = new TailscaleTunnel();
 let tailscaleState: TailscaleState = { installed: false, loggedIn: false };
+/** 진행 중인 Tailscale 상태 확인 (동시에 여러 번 실행하지 않게 묶어 둡니다) */
+let tailscaleCheckTask: Promise<TailscaleState> | null = null;
 /** 진행 중인 로그인 작업 (중복 실행 방지) */
 let tailscaleLoginTask: Promise<void> | null = null;
 let lastTailscaleBroadcast = 0;
@@ -188,6 +192,7 @@ function buildState(): AppState {
           : '원격 마우스·키보드 조작은 Windows에서만 동작합니다.',
     },
     onboardingCompleted: config.onboardingCompleted === true,
+    autoStartTunnel: config.autoStartTunnel === true,
     autoLaunch: autoLaunchInfo.enabled,
     autoLaunchDetail: autoLaunchInfo.detail,
     autoLaunchError: autoLaunchInfo.error,
@@ -317,7 +322,7 @@ async function startTunnel(): Promise<{ ok: boolean; message: string }> {
   if (activeTunnelRunning()) return { ok: true, message: '이미 실행 중입니다.' };
 
   const mode: TunnelMode = config.tunnelMode ?? 'quick';
-  setTunnelState({ status: 'starting', error: undefined, url: '', mode, progress: undefined });
+  setTunnelState({ status: 'starting', error: undefined, url: '', mode, progress: undefined, notice: undefined });
   if (mode === 'cloudflare-named') return startNamedTunnel();
   if (mode === 'tailscale-funnel') return startTailscaleTunnel();
   return startQuickTunnel();
@@ -493,7 +498,7 @@ async function startTailscaleTunnel(): Promise<{ ok: boolean; message: string }>
 async function stopTunnel(): Promise<void> {
   await Promise.all([quickTunnel.stop(), namedTunnel.stop(), tailscaleTunnel.stop()]);
   bridge.setPublicUrl('');
-  setTunnelState({ status: 'stopped', url: '', error: undefined, protocol: undefined });
+  setTunnelState({ status: 'stopped', url: '', error: undefined, protocol: undefined, notice: undefined });
 }
 
 /** 터널 방식·토큰·고정 주소를 저장합니다. 토큰은 OS 암호화(safeStorage)로만 저장합니다. */
@@ -530,6 +535,25 @@ async function configureTunnel(draft: TunnelConfigureRequest): Promise<{ ok: boo
   }
 }
 
+/**
+ * "앱 실행 시 터널 자동 시작" 설정을 저장합니다.
+ * 켤 때 터널이 꺼져 있으면 지금 한 번 열어, 다음 실행까지 기다리지 않아도 되게 합니다.
+ */
+async function setAutoStartTunnel(enabled: boolean): Promise<ToggleResult> {
+  const next = enabled === true;
+  config.autoStartTunnel = next;
+  saveConfig();
+  let message = next
+    ? `앱을 실행하면 ${tunnelModeLabel(config.tunnelMode ?? 'quick')} 터널도 자동으로 엽니다.`
+    : '앱 실행 시 터널 자동 시작을 껐습니다.';
+  if (next && bridge?.isRunning && !activeTunnelRunning()) {
+    const result = await startTunnel();
+    message = result.ok ? `${message} ${result.message}` : `${message} 지금은 열지 못했습니다 — ${result.message}`;
+  }
+  pushState();
+  return { ok: true, enabled: config.autoStartTunnel === true, message };
+}
+
 /** 마지막 줄만 짧게 (winget/tailscale 출력을 그대로 화면에 쏟지 않게) */
 function lastOutputLine(text: string): string {
   const lines = String(text ?? '')
@@ -563,8 +587,30 @@ async function waitForTailscaleBinary(attempts = 6, intervalMs = 1_500): Promise
   return findTailscale();
 }
 
+/** Tailscale 상태를 읽어 화면에 반영합니다. */
+async function readTailscaleAndPublish(binPath: string, timeoutMs = 8_000): Promise<TailscaleState> {
+  const status = await readTailscaleStatus(binPath, timeoutMs);
+  tailscaleState = {
+    ...status,
+    busy: tailscaleState.busy,
+    detail: tailscaleState.detail,
+    progress: tailscaleState.progress,
+    checking: false,
+    // 로그인되면 로그인 안내 링크는 더 보여줄 필요가 없습니다.
+    authUrl: status.loggedIn ? undefined : tailscaleState.authUrl,
+    authKind: status.loggedIn ? undefined : tailscaleState.authKind,
+  };
+  pushTailscaleState(true);
+  return tailscaleState;
+}
+
 /** Tailscale CLI 설치·로그인 상태를 확인해 상태 배지에 반영합니다. */
-async function checkTailscale(): Promise<TailscaleState> {
+async function runTailscaleCheck(): Promise<TailscaleState> {
+  // 읽는 동안 UI 가 "로그인 안 됨"으로 단정하지 않게 확인 중임을 먼저 알립니다.
+  if (tailscaleState.installed && !tailscaleState.checking) {
+    tailscaleState = { ...tailscaleState, checking: true };
+    pushTailscaleState(true);
+  }
   const found = findTailscale();
   if (!found.found || !found.path) {
     tailscaleState = {
@@ -575,23 +621,97 @@ async function checkTailscale(): Promise<TailscaleState> {
       dnsName: undefined,
       publicUrl: undefined,
       checkedAt: Date.now(),
+      checking: false,
       detail: tailscaleState.busy ? tailscaleState.detail : undefined,
       error: `Tailscale이 설치되어 있지 않습니다. ${TAILSCALE_INSTALL_HINT}`,
     };
-  } else {
-    const status = await readTailscaleStatus(found.path);
-    tailscaleState = {
-      ...status,
-      busy: tailscaleState.busy,
-      detail: tailscaleState.detail,
-      progress: tailscaleState.progress,
-      // 로그인되면 로그인 안내 링크는 더 보여줄 필요가 없습니다.
-      authUrl: status.loggedIn ? undefined : tailscaleState.authUrl,
-      authKind: status.loggedIn ? undefined : tailscaleState.authKind,
-    };
+    pushTailscaleState(true);
+    return tailscaleState;
   }
-  pushTailscaleState(true);
-  return tailscaleState;
+  return readTailscaleAndPublish(found.path);
+}
+
+/** 여러 화면·이벤트가 동시에 상태를 요청해도 CLI 를 한 번만 실행하게 묶습니다. */
+async function checkTailscale(): Promise<TailscaleState> {
+  if (tailscaleCheckTask) return tailscaleCheckTask;
+  const task = runTailscaleCheck();
+  tailscaleCheckTask = task;
+  try {
+    return await task;
+  } finally {
+    if (tailscaleCheckTask === task) tailscaleCheckTask = null;
+  }
+}
+
+/**
+ * 마지막 확인이 오래됐고 아직 로그인 전이면 조용히 다시 읽습니다.
+ * 화면이 처음 상태를 읽을 때(state:get)·창을 다시 열 때 같이 불러,
+ * "상태 새로고침"을 누르지 않아도 최신 상태가 되게 합니다.
+ */
+function requestTailscaleRefreshIfStale(maxAgeMs = 4_000): void {
+  if (!tailscaleState.installed || tailscaleState.loggedIn) return;
+  if (tailscaleState.busy || tailscaleState.checking || tailscaleCheckTask) return;
+  if (Date.now() - (tailscaleState.checkedAt ?? 0) < maxAgeMs) return;
+  void checkTailscale();
+}
+
+/**
+ * 앱을 켠 직후 Windows 에서는 tailscaled 서비스가 늦게 올라와 `Starting`·연결 실패를
+ * 돌려주는 경우가 있습니다. 결론(Running 또는 확실한 미로그인)이 날 때까지 짧게 다시 읽어,
+ * 사용자가 새로고침을 누르지 않아도 바로 로그인됨으로 보이게 합니다.
+ */
+async function watchTailscaleOnBoot(binPath: string): Promise<void> {
+  try {
+    await watchTailscaleStatus({
+      readStatus: () => readTailscaleAndPublish(binPath),
+      shouldStop: () => tailscaleLoginTask !== null || tailscaleSetup.running,
+    });
+  } catch (error) {
+    console.error('tailscale boot watch failed', error);
+  }
+}
+
+/** 앱 실행 시 터널 자동 시작 (v0.2.5) — 준비물이 없으면 팝업 없이 안내만 남깁니다. */
+async function autoStartTunnelOnLaunch(): Promise<void> {
+  const mode: TunnelMode = config.tunnelMode ?? 'quick';
+  const plan = planAutoStart({
+    enabled: config.autoStartTunnel === true,
+    mode,
+    bridgeRunning: bridge?.isRunning === true,
+    cloudflaredFound: tunnelState.cloudflared.found,
+    cloudflareTokenSaved: Boolean(config.tunnelTokenSealed),
+    cloudflarePublicUrl: config.tunnelPublicUrl ?? '',
+    tailscale: tailscaleState,
+  });
+
+  if (plan.action === 'skip') {
+    if (plan.notice) setTunnelState({ notice: plan.notice });
+    return;
+  }
+
+  if (plan.action === 'wait-tailscale') {
+    const found = findTailscale();
+    const binPath = found.path;
+    if (!found.found || !binPath) {
+      setTunnelState({ status: 'stopped', url: '', notice: tailscaleAutoStartNotice(tailscaleState) });
+      return;
+    }
+    const watched = await watchTailscaleStatus({
+      readStatus: () => readTailscaleAndPublish(binPath),
+      delays: [1_000, 2_000, 3_000, 4_000],
+      shouldStop: () => tailscaleLoginTask !== null || tailscaleSetup.running,
+    });
+    if (!watched.state?.loggedIn) {
+      setTunnelState({ status: 'stopped', url: '', notice: tailscaleAutoStartNotice(watched.state ?? tailscaleState) });
+      return;
+    }
+  }
+
+  const result = await startTunnel();
+  if (!result.ok) {
+    // startTunnel 이 이미 오류 상태와 안내 문구를 넣습니다. 자동 시작 때는 팝업을 띄우지 않습니다.
+    console.log('[autostart] tunnel start failed:', result.message);
+  }
 }
 
 /**
@@ -974,7 +1094,11 @@ function registerIpc(): void {
   if (ipcRegistered) return;
   ipcRegistered = true;
 
-  ipcMain.handle(IPC.stateGet, () => buildState());
+  ipcMain.handle(IPC.stateGet, () => {
+    // 화면이 상태를 읽을 때 너무 오래된 Tailscale 값이면 뒤에서 조용히 다시 읽습니다.
+    requestTailscaleRefreshIfStale();
+    return buildState();
+  });
 
   ipcMain.handle(IPC.rootsAdd, async () => addRootsInteractive());
 
@@ -1002,6 +1126,7 @@ function registerIpc(): void {
     return buildState();
   });
   ipcMain.handle(IPC.tunnelConfigure, (_e, draft: TunnelConfigureRequest) => configureTunnel(draft ?? {}));
+  ipcMain.handle(IPC.tunnelAutoStart, (_e, enabled: boolean): Promise<ToggleResult> => setAutoStartTunnel(enabled === true));
   ipcMain.handle(IPC.tailscaleCheck, () => checkTailscale());
   ipcMain.handle(IPC.tailscaleInstall, () => installTailscale());
   ipcMain.handle(IPC.tailscaleLogin, () => loginTailscale());
@@ -1119,6 +1244,10 @@ function rebuildTrayMenu(): void {
       {
         label: autoLaunchInfo.enabled ? 'Windows 시작 시 자동 실행 끄기' : 'Windows 시작 시 자동 실행 켜기',
         click: () => void applyAutoLaunch(!autoLaunchInfo.enabled),
+      },
+      {
+        label: config.autoStartTunnel === true ? '앱 실행 시 터널 자동 시작 끄기' : '앱 실행 시 터널 자동 시작 켜기',
+        click: () => void setAutoStartTunnel(config.autoStartTunnel !== true),
       },
       { label: '긴급 차단 (터널 끄기 + 토큰 폐기)', click: () => void killSwitch() },
       { type: 'separator' },
@@ -1243,6 +1372,7 @@ function createWindow(options: { show?: boolean } = {}): void {
   // 트레이에서 다시 열었을 때도 대기 중인 승인 요청·로그가 최신 상태로 보이게 한다.
   win.on('show', () => {
     win.flashFrame(false);
+    requestTailscaleRefreshIfStale();
     pushState();
   });
 
@@ -1309,9 +1439,9 @@ async function bootstrap(): Promise<void> {
   tunnelState = { ...tunnelState, cloudflared: { found: cloudflared.found, path: cloudflared.path, source: cloudflared.source } };
 
   const tailscale = findTailscale();
-  tailscaleState = { installed: tailscale.found, path: tailscale.path, loggedIn: false };
-  // 설치되어 있으면 로그인 상태까지 읽어 둡니다(대시보드 버튼이 바로 맞게).
-  if (tailscale.found) void checkTailscale();
+  // 설치되어 있으면 로그인 상태는 부팅 직후(서비스 기동 포함) watchTailscaleOnBoot 가 읽습니다.
+  // 그 전까지는 "확인 중"으로 두어 로그인된 PC 를 미로그인으로 잘못 보여주지 않게 합니다.
+  tailscaleState = { installed: tailscale.found, path: tailscale.path, loggedIn: false, checking: tailscale.found };
 
   bridge = new BridgeServer({
     port: config.port,
@@ -1409,9 +1539,11 @@ async function bootstrap(): Promise<void> {
     showWindow();
   }
 
-  if (config.tunnelAutoStart) {
-    void startTunnel();
-  }
+  // 설치되어 있으면 부팅 직후 상태(로그인·Funnel 준비)를 새로고침 없이 자동으로 읽습니다.
+  if (tailscale.found && tailscale.path) void watchTailscaleOnBoot(tailscale.path);
+
+  // 설정에서 "앱 실행 시 터널 자동 시작"을 켰으면 바로 터널까지 열어 둡니다.
+  if (config.autoStartTunnel === true) void autoStartTunnelOnLaunch();
 }
 
 /**

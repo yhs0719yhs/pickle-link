@@ -6,7 +6,7 @@ export type RunAction = (key: string, fn: () => Promise<unknown>, success?: stri
 function createMockState(): AppState {
   return {
     deviceName: 'DESKTOP-DEMO',
-    version: '0.2.4',
+    version: '0.2.5',
     platform: 'win32',
     server: {
       running: true,
@@ -77,9 +77,10 @@ function createMockState(): AppState {
       note: '커서 이동·클릭·드래그·스크롤과 글자 입력·단축키를 허용합니다. 입력한 내용은 로그에 남기지 않습니다.',
     },
     onboardingCompleted: false,
+    autoStartTunnel: false,
     autoLaunch: false,
     autoLaunchDetail: '등록되지 않음',
-    update: { status: 'idle', currentVersion: '0.2.4' },
+    update: { status: 'idle', currentVersion: '0.2.5' },
   };
 }
 
@@ -98,6 +99,11 @@ function createMockApi(): PickleLinkApi {
     configureTunnel: async (request) => ({
       ok: true,
       message: `터널 설정을 저장했습니다. (${request.mode ?? state.tunnel.mode ?? 'quick'})`,
+    }),
+    setAutoStartTunnel: async (enabled) => ({
+      ok: true,
+      enabled,
+      message: enabled ? '앱을 실행하면 터널도 자동으로 엽니다.' : '앱 실행 시 터널 자동 시작을 껐습니다.',
     }),
     checkTailscale: async () => ({
       installed: false,

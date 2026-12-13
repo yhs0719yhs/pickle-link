@@ -4,9 +4,19 @@
 PickleLink는 내 컴퓨터에서만 열리는 작은 로컬 API를 만들고, Cloudflare Tunnel로 그 API를 HTTPS 주소로 노출합니다. 피클은 토큰 하나로 그 주소에 접근해 **허용한 폴더의 파일을 읽고 쓰고, 필요하면 명령을 실행하고, 화면을 볼 수 있습니다**.
 
 > Windows · macOS · Linux 데스크톱 앱 (Electron + React + TypeScript)
-> 4단계 온보딩(건너뛰기 가능) · **터널 3가지(임시 / Cloudflare 고정 / Tailscale Funnel)** · **Tailscale 원클릭 설치·로그인** · 상주 셸 세션 · 화면 읽기 · **화면 조작(마우스·키보드)** · 다이나믹 아일랜드 물방울 알림 · GitHub 자동 업데이트
+> 4단계 온보딩(건너뛰기 가능) · **터널 3가지(임시 / Cloudflare 고정 / Tailscale Funnel)** · **Tailscale 원클릭 설치·로그인** · **앱 실행 시 터널 자동 시작** · 상주 셸 세션 · 화면 읽기 · **화면 조작(마우스·키보드)** · 다이나믹 아일랜드 물방울 알림 · GitHub 자동 업데이트
 
 🎬 **[43초 데모 영상 — 설치부터 터널 연결까지](https://github.com/yhs0719yhs/pickle-link/releases/download/v0.2.1/picklelink-demo-v0.2.1.mp4)** (한국어 나레이션·자막)
+
+---
+
+## v0.2.5 에서 달라진 것
+
+| 항목 | 내용 |
+| --- | --- |
+| **Tailscale 상태 자동 인식** | 앱을 켰을 때 Tailscale 에 이미 로그인되어 있는데도 "로그인 안 됨"으로 보이고 **상태 새로고침**을 눌러야만 맞던 문제를 고쳤습니다. 앱은 부팅 직후 서비스가 올라오는 동안(`Starting`·`tailscaled` 연결 실패) **0.6초→최대 8초 간격으로 결론이 날 때까지 다시 읽고**, `Running` 이 되면 새로고침 없이 바로 "로그인됨"으로 바뀝니다. 창을 다시 열 때·화면이 처음 상태를 읽을 때도 오래된 값이면 조용히 다시 확인합니다. 확인 중에는 "상태 확인 중"으로 표시해 미로그인으로 단정하지 않습니다. |
+| **앱 실행 시 터널 자동 시작** | 설정 탭 → **시작 동작**에 **앱 실행 시 터널 자동 시작** 토글을 추가했습니다. 켜 두면 PickleLink 가 켜질 때 선택한 방식(빠른 임시 / Cloudflare 고정 / Tailscale Funnel)으로 **터널까지 자동으로** 열립니다. 켜는 순간에도 터널이 꺼져 있으면 한 번 함께 시작합니다. |
+| **방식별 안전한 자동 시작** | `Tailscale Funnel` 은 앱 기동 직후 서비스가 준비되는 대로 자동 시작하고, 아직 로그인 전이면 오류 팝업 없이 **어떤 준비가 남았는지 한 줄로** 알려줍니다. `Cloudflare 고정` 은 토큰·고정 주소가 저장되어 있을 때만, `빠른 임시` 는 cloudflared 가 있으면 바로 시작합니다. 온보딩을 마치지 않았어도 동작합니다. |
 
 ---
 
@@ -101,6 +111,7 @@ PickleLink는 그 사이를 잇는 **다리**입니다.
 | 물방울 알림 | 작업 시작 시 모니터 상단 중앙에 투명·alwaysOnTop·click-through 알약이 내려왔다 올라감 |
 | 시스템 트레이 | 창을 닫아도 상주. 열기 / 연결 정보 복사 / 터널 시작·중지 / 화면 읽기·조작 토글 / 자동 실행 / 긴급 차단 / 완전 종료 |
 | 시작 시 자동 실행 | Windows `HKCU\...\Run` 등록(`"…\PickleLink.exe" --hidden`) — 로그인하면 트레이에서 조용히 시작. 포터블판은 배포된 `.exe` 경로를 등록 |
+| 앱 실행 시 터널 자동 시작 | 설정 탭의 토글. 켜 두면 앱이 켜질 때 선택한 방식으로 터널까지 자동으로 엽니다(트레이 메뉴에서도 토글). Tailscale Funnel 은 서비스가 준비되는 대로 시작 |
 | 허용 폴더 관리 | 폴더 추가/삭제 UI. **그 밖의 경로는 전부 403** |
 | 명령 실행 3단계 | 꺼짐(기본) / 매번 승인(창에서 직접 승인) / 허용 폴더 자동 실행 |
 | 실시간 타임라인 | 모든 요청의 시각·메서드·경로·상태·응답 시간 |
@@ -153,6 +164,7 @@ macOS/Linux는 소스에서 빌드할 수 있습니다(아래 참고). Windows�
 - **연결 탭**에서 터널 방식을 고릅니다. 빠른 임시는 클릭 한 번, Cloudflare 고정은 토큰·주소를 저장한 뒤, Tailscale Funnel은 **Tailscale 설치 → 로그인** 버튼을 누른 뒤 시작합니다.
 - **터널 시작** → 주소가 뜹니다. 빠른 임시는 `https://….trycloudflare.com`, 고정 터널은 저장한 `https://…` 주소입니다. (cloudflared가 없으면 `cloudflared 원클릭 설치`)
 - **"피클에게 보낼 연결 정보 복사"** → 프롬프트를 피클 채팅에 붙여넣기
+- 매번 켜기 귀찮다면 **설정 탭 → 시작 동작 → 앱 실행 시 터널 자동 시작**을 켜세요. 다음부터는 앱만 켜도 선택한 방식으로 터널이 함께 열립니다(Windows 시작 시 자동 실행과 같이 켜면 로그인만 하면 연결까지 끝납니다).
 - 피클이 작업을 시작하면 화면 위로 **물방울 알림**이 내려옵니다.
 - 끝나면 터널 중지 또는 **긴급 차단**.
 
@@ -263,7 +275,9 @@ src/
     tunnel-modes.ts     터널 방식 검증·인자 생성·토큰 마스킹·Tailscale 상태 파싱 (순수 함수)
     named-tunnel.ts     Cloudflare Named Tunnel 실행 (토큰 로그 비노출)
     tailscale.ts        Tailscale CLI 탐색·Funnel 열기/내리기·Funnel 활성화 URL 파싱
+    tailscale-watch.ts  부팅 직후 Tailscale 상태 재조회 (Starting·서비스 기동 중이면 잠깐 기다림)
     tailscale-setup.ts  Tailscale 원클릭 설치(winget)·로그인(tailscale up) 실행기·완료 폴링
+    tunnel-autostart.ts 앱 실행 시 터널 자동 시작 판단 (방식별 준비물 확인·건너뛴 이유 안내)
     config.ts           설정 저장 (0600)
   preload/              contextBridge API (index, overlay)
   renderer/             React + Tailwind UI (온보딩 · 대시보드 · 오버레이)
@@ -276,8 +290,8 @@ tests/                  Vitest
 ### 릴리즈
 
 ```bash
-npm version 0.2.4 --no-git-tag-version   # package.json 버전
-git tag v0.2.4 && git push origin main v0.2.4
+npm version 0.2.5 --no-git-tag-version   # package.json 버전
+git tag v0.2.5 && git push origin main v0.2.5
 ```
 
 태그를 푸시하면 GitHub Actions가 `ubuntu-latest`에서 타입체크·테스트·빌드를 검증하고, `windows-latest`에서 NSIS 설치판과 포터블 `.exe`, `latest.yml`(자동 업데이트 메타데이터)을 만들어 Release에 업로드합니다. 이미 설치한 앱은 다음 실행 때 새 버전을 감지합니다.

@@ -70,6 +70,26 @@ describe('config', () => {
     expect(loaded.version).toBe(1);
     expect(loaded.execMode).toBe('off');
   });
+
+  it('앱 실행 시 터널 자동 시작은 기본으로 꺼져 있고 저장·복원된다', () => {
+    const dir = path.join(base, 'cfg3');
+    expect(defaultConfig(base).autoStartTunnel).toBe(false);
+    expect(readConfig(path.join(base, 'none'), base).autoStartTunnel).toBe(false);
+
+    writeConfig(dir, { ...defaultConfig(base), autoStartTunnel: true, tunnelMode: 'tailscale-funnel' });
+    const loaded = readConfig(dir, base);
+    expect(loaded.autoStartTunnel).toBe(true);
+    expect(loaded.tunnelMode).toBe('tailscale-funnel');
+  });
+
+  it('v0.2.4 이하의 tunnelAutoStart 값을 새 이름으로 옮긴다', () => {
+    const dir = path.join(base, 'cfg4');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({ version: 1, tunnelAutoStart: true, tunnelMode: 'quick' }));
+    const loaded = readConfig(dir, base);
+    expect(loaded.autoStartTunnel).toBe(true);
+    expect(loaded.tunnelAutoStart).toBeUndefined();
+  });
 });
 
 describe('민감 경로', () => {

@@ -49,13 +49,15 @@ export function TailscaleSetup({ state, onToast, compact = false }: { state: App
   const platform = state.platform;
   const stage = tailscaleSetupStage(ts);
   const busy = ts?.busy;
+  /** 앱을 켠 직후 등, 상태를 읽는 중 (로그인 여부를 아직 단정하지 않습니다) */
+  const checkingStage = ts?.installed === true && ts?.loggedIn !== true && ts?.checking === true && !busy;
   const authUrl = ts?.authUrl;
   const downloadUrl = tailscaleDownloadUrl(platform);
   const [working, setWorking] = useState<'install' | 'login' | 'check' | null>(null);
 
   const rows: Array<{ label: string; value: string; ok?: boolean }> = [
     { label: 'CLI', value: ts?.installed ? (ts.version ? `v${ts.version}` : '설치됨') : '없음', ok: ts?.installed === true },
-    { label: '로그인', value: ts?.loggedIn ? '되어 있음' : stage === 'install' ? '설치 후 로그인' : '안 되어 있음', ok: ts?.loggedIn === true },
+    { label: '로그인', value: ts?.loggedIn ? '되어 있음' : checkingStage ? '확인 중…' : stage === 'install' ? '설치 후 로그인' : '안 되어 있음', ok: ts?.loggedIn === true },
     { label: 'tailnet 주소', value: ts?.publicUrl ?? ts?.dnsName ?? '—', ok: Boolean(ts?.publicUrl) },
   ];
 
@@ -100,7 +102,7 @@ export function TailscaleSetup({ state, onToast, compact = false }: { state: App
             {installing ? '설치 중…' : 'Tailscale 설치'}
           </button>
         )}
-        {stage === 'login' && (
+        {stage === 'login' && !checkingStage && (
           <button
             type="button"
             className="btn-primary !py-1.5 !text-[11.5px]"
@@ -110,6 +112,11 @@ export function TailscaleSetup({ state, onToast, compact = false }: { state: App
           >
             {loggingIn ? '로그인 대기 중…' : 'Tailscale 로그인'}
           </button>
+        )}
+        {checkingStage && (
+          <Badge tone="neutral" dot>
+            상태 확인 중
+          </Badge>
         )}
         {stage === 'ready' && (
           <Badge tone="mint" dot>
@@ -186,7 +193,7 @@ export function TailscaleSetup({ state, onToast, compact = false }: { state: App
         </div>
       )}
 
-      {ts?.error && (
+      {ts?.error && !checkingStage && (
         <p className="rounded-lg border border-amber-400/30 bg-amber-400/[0.06] px-2.5 py-1.5 text-[10.5px] leading-relaxed text-amber-100">
           {ts.error}
         </p>
