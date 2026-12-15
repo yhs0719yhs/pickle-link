@@ -1,6 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { isSensitivePath } from './sensitive.js';
+import { comparisonKey, isWindowsNamespacePath, stripWindowsNamespace } from './win-path.js';
+
+export { comparisonKey, isWindowsNamespacePath, stripWindowsNamespace };
 
 export type PathErrorCode = 'invalid_path' | 'outside_roots' | 'sensitive' | 'not_found' | 'no_roots';
 
@@ -47,6 +50,32 @@ export function createPlatformApi(platform: NodeJS.Platform = process.platform):
 
 const MAX_PATH_LENGTH = 4096;
 
+function rootsRealpath(roots: string[]): string[] {
+  return roots.map((root) => {
+    try {
+      return fs.realpathSync.native(root);
+    } catch {
+      return root;
+    }
+  });
+}
+
+/**
+ * 이미 열린 파일 핸들의 실제 경로가 허용 폴더 안인지 다시 확인합니다.
+ * (검사와 사용 사이에 링크가 바뀌는 TOCTOU 를 좁히기 위한 두 번째 검사)
+ */
+export function assertRealPathInsideRoots(
+  realPath: string,
+  roots: string[],
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const candidates = rootsRealpath(roots);
+  if (!candidates.some((root) => isInside(root, realPath, platform))) {
+    throw new PathGuardError('outside_roots', 'resolved path escapes the allowed folders (symlink or renamed path)');
+  }
+  return realPath;
+}
+
 /**
  * Decodes percent-encoding repeatedly so `%252e%252e` cannot smuggle `..` past
  * a single decode pass. Throws on malformed encoding or NUL/control bytes.
@@ -75,15 +104,9 @@ function pathLib(platform: NodeJS.Platform) {
   return platform === 'win32' ? path.win32 : path.posix;
 }
 
-function comparable(p: string, caseInsensitive: boolean): string {
-  const unified = p.replace(/\\/g, '/').replace(/\/+$/, '');
-  return caseInsensitive ? unified.toLowerCase() : unified;
-}
-
 export function isInside(root: string, target: string, platform: NodeJS.Platform = process.platform): boolean {
-  const ci = platform === 'win32' || platform === 'darwin';
-  const r = comparable(root, ci);
-  const t = comparable(target, ci);
+  const r = comparisonKey(root, platform);
+  const t = comparisonKey(target, platform);
   if (r === '') return false;
   return t === r || t.startsWith(`${r}/`);
 }
@@ -105,6 +128,13 @@ export function resolveSafePath(
   if (roots.length === 0) throw new PathGuardError('no_roots', '허용된 폴더가 없습니다. PickleLink에서 폴더를 먼저 추가하세요.');
 
   const input = normalizeRequestPath(rawInput);
+
+  if (platform === 'win32' && isWindowsNamespacePath(input)) {
+    throw new PathGuardError(
+      'invalid_path',
+      '\\?\ · \\.\ 같은 Windows 장치·네임스페이스 경로는 허용하지 않습니다. 일반 드라이브 경로를 쓰세요.',
+    );
+  }
 
   if (input.startsWith('~')) throw new PathGuardError('invalid_path', '~ 경로는 지원하지 않습니다. 절대 경로를 사용하세요.');
 

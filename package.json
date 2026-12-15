@@ -1,6 +1,6 @@
 {
   "name": "pickle-link",
-  "version": "0.2.5",
+  "version": "0.2.6",
   "private": true,
   "description": "PickleLink — 클라우드 AI 피클(Pickle)과 내 PC를 안전하게 잇는 데스크톱 브리지",
   "author": {

@@ -7,8 +7,8 @@ import { QuickTunnel, downloadCloudflared, findCloudflared } from './cloudflared
 import { NamedTunnel } from './named-tunnel.js';
 import { TailscaleTunnel, findTailscale, readTailscaleStatus, runTailscaleCommand } from './tailscale.js';
 import { TailscaleSetupRunner, waitForTailscaleRunning } from './tailscale-setup.js';
-import { watchTailscaleStatus } from './tailscale-watch.js';
-import { planAutoStart, tailscaleAutoStartNotice } from './tunnel-autostart.js';
+import { waitForTailscaleReady, BOOT_TAILSCALE_WINDOW_MS } from './tailscale-watch.js';
+import { planAutoStart, planAutoStartAfterWait, autoStartRetryPlan, tailscaleAutoStartNotice, tailscaleBootTimeoutNotice } from './tunnel-autostart.js';
 import { extractTailscaleAuthUrl, tailscaleDownloadUrl } from '../shared/tailscale.js';
 import {
   TAILSCALE_INSTALL_HINT,
@@ -74,6 +74,8 @@ let tailscaleState: TailscaleState = { installed: false, loggedIn: false };
 let tailscaleCheckTask: Promise<TailscaleState> | null = null;
 /** 진행 중인 로그인 작업 (중복 실행 방지) */
 let tailscaleLoginTask: Promise<void> | null = null;
+/** 부팅 직후 Tailscale 준비를 기다리는 작업 (자동 시작과 화면이 같은 작업을 공유) */
+let tailscaleBootTask: Promise<Awaited<ReturnType<typeof waitForTailscaleReady>>> | null = null;
 let lastTailscaleBroadcast = 0;
 const logs: RequestLogEntry[] = [];
 const pendingApprovals: ApprovalRequest[] = [];
@@ -394,6 +396,8 @@ async function startNamedTunnel(): Promise<{ ok: boolean; message: string }> {
 
   const publicUrl = prereq.publicUrl;
   const protocol = settings.http2 ? 'http2' : 'auto';
+  // v0.2.6: 터널이 뜨기 전에 Host 허용 목록에 넣어 두어, 첫 요청이 421 로 막히지 않게 합니다.
+  bridge.allowTunnelHost(publicUrl);
   setTunnelState({
     status: 'starting',
     error: undefined,
@@ -456,6 +460,7 @@ async function startTailscaleTunnel(): Promise<{ ok: boolean; message: string }>
     return { ok: false, message };
   }
 
+  if (status.publicUrl) bridge.allowTunnelHost(status.publicUrl);
   const result = await tailscaleTunnel.start(
     found.path,
     bridge.port,
@@ -657,21 +662,46 @@ function requestTailscaleRefreshIfStale(maxAgeMs = 4_000): void {
 
 /**
  * 앱을 켠 직후 Windows 에서는 tailscaled 서비스가 늦게 올라와 `Starting`·연결 실패를
- * 돌려주는 경우가 있습니다. 결론(Running 또는 확실한 미로그인)이 날 때까지 짧게 다시 읽어,
+ * 돌려주는 경우가 있습니다. 결론(Running 또는 확실한 미로그인)이 날 때까지 다시 읽어,
  * 사용자가 새로고침을 누르지 않아도 바로 로그인됨으로 보이게 합니다.
+ *
+ * v0.2.6: PC 를 처음 켠 직후처럼 서비스가 몇 분 늦게 올라오는 경우까지 기다립니다
+ * (최대 BOOT_TAILSCALE_WINDOW_MS). 화면 표시와 "앱 실행 시 터널 자동 시작"이
+ * 같은 작업을 공유해, Tailscale 이 늦게 올라와도 한 번만 읽고 함께 깨어납니다.
  */
-async function watchTailscaleOnBoot(binPath: string): Promise<void> {
-  try {
-    await watchTailscaleStatus({
-      readStatus: () => readTailscaleAndPublish(binPath),
-      shouldStop: () => tailscaleLoginTask !== null || tailscaleSetup.running,
-    });
-  } catch (error) {
+function ensureTailscaleBootWatch(binPath: string): Promise<Awaited<ReturnType<typeof waitForTailscaleReady>>> {
+  if (tailscaleBootTask) return tailscaleBootTask;
+  const task = waitForTailscaleReady({
+    readStatus: () => readTailscaleAndPublish(binPath),
+    windowMs: BOOT_TAILSCALE_WINDOW_MS,
+    shouldStop: () => tailscaleLoginTask !== null || tailscaleSetup.running,
+  }).catch((error) => {
     console.error('tailscale boot watch failed', error);
-  }
+    return { state: tailscaleState, attempts: 0, ready: tailscaleState.loggedIn, stopped: false, elapsedMs: 0 };
+  });
+  tailscaleBootTask = task;
+  return task;
 }
 
-/** 앱 실행 시 터널 자동 시작 (v0.2.5) — 준비물이 없으면 팝업 없이 안내만 남깁니다. */
+/** 설치 직후·부팅 직후에는 CLI 경로가 잠시 안 보일 수 있어 조금 더 찾아봅니다. */
+async function findTailscaleForBoot(): Promise<{ found: boolean; path?: string }> {
+  const found = findTailscale();
+  if (found.found && found.path) return found;
+  const retried = await waitForTailscaleBinary(4, 2_000);
+  if (retried.found && retried.path) {
+    tailscaleState = {
+      ...tailscaleState,
+      installed: true,
+      path: retried.path,
+      checking: true,
+      checkedAt: Date.now(),
+    };
+    pushTailscaleState(true);
+  }
+  return retried;
+}
+
+/** 앱 실행 시 터널 자동 시작 (v0.2.6) — 준비물이 없으면 팝업 없이 안내만 남깁니다. */
 async function autoStartTunnelOnLaunch(): Promise<void> {
   const mode: TunnelMode = config.tunnelMode ?? 'quick';
   const plan = planAutoStart({
@@ -690,27 +720,41 @@ async function autoStartTunnelOnLaunch(): Promise<void> {
   }
 
   if (plan.action === 'wait-tailscale') {
-    const found = findTailscale();
+    const found = await findTailscaleForBoot();
     const binPath = found.path;
     if (!found.found || !binPath) {
       setTunnelState({ status: 'stopped', url: '', notice: tailscaleAutoStartNotice(tailscaleState) });
       return;
     }
-    const watched = await watchTailscaleStatus({
-      readStatus: () => readTailscaleAndPublish(binPath),
-      delays: [1_000, 2_000, 3_000, 4_000],
-      shouldStop: () => tailscaleLoginTask !== null || tailscaleSetup.running,
+    // "컴퓨터를 켜면 잠시 있다 Tailscale 이 올라오면 자동으로 켜지기" — 최대 몇 분 기다립니다.
+    setTunnelState({ notice: plan.message, error: undefined });
+    const waited = await ensureTailscaleBootWatch(binPath);
+    const decision = planAutoStartAfterWait({
+      enabled: config.autoStartTunnel === true,
+      alreadyRunning: activeTunnelRunning(),
+      loggedIn: waited.state?.loggedIn === true,
+      state: waited.state ?? tailscaleState,
+      waitedMinutes: Math.max(1, Math.round((waited.elapsedMs || BOOT_TAILSCALE_WINDOW_MS) / 60_000)),
     });
-    if (!watched.state?.loggedIn) {
-      setTunnelState({ status: 'stopped', url: '', notice: tailscaleAutoStartNotice(watched.state ?? tailscaleState) });
+    if (!decision.start) {
+      const notice = decision.notice ?? tailscaleBootTimeoutNotice(waited.state ?? tailscaleState);
+      if (notice) setTunnelState({ status: 'stopped', url: '', notice });
       return;
     }
   }
 
-  const result = await startTunnel();
-  if (!result.ok) {
+  // 부팅 직후엔 `tailscale funnel` 이 서비스 준비 직후라 잠깐 실패할 수 있어 몇 번 다시 시도합니다.
+  for (let attempt = 0; ; attempt += 1) {
+    const result = await startTunnel();
+    if (result.ok) return;
     // startTunnel 이 이미 오류 상태와 안내 문구를 넣습니다. 자동 시작 때는 팝업을 띄우지 않습니다.
     console.log('[autostart] tunnel start failed:', result.message);
+    const retry = autoStartRetryPlan(attempt);
+    if (!retry.retry) return;
+    if (config.autoStartTunnel !== true || activeTunnelRunning()) return;
+    setTunnelState({ notice: `앱 실행 시 자동 시작: 터널을 다시 시도합니다 (${Math.round(retry.delayMs / 1000)}초 뒤).` });
+    await new Promise((resolve) => setTimeout(resolve, retry.delayMs));
+    if (config.autoStartTunnel !== true || activeTunnelRunning()) return;
   }
 }
 
@@ -816,6 +860,18 @@ async function installTailscale(): Promise<TailscaleSetupResult> {
     downloadUrl,
     message: '자동 설치를 마치지 못했습니다. 공식 설치 파일로 설치해 주세요.',
   };
+}
+
+/**
+ * 로그인을 마쳤을 때, "앱 실행 시 터널 자동 시작"이 켜져 있고 터널이 꺼져 있으면
+ * 다시 실행하지 않아도 그 자리에서 연결합니다 (v0.2.6).
+ * (부팅 대기는 로그인 시작과 함께 멈추므로, 로그인 뒤에 한 번 더 불러 줍니다)
+ */
+function autoStartTunnelAfterLogin(): void {
+  if (config?.autoStartTunnel !== true) return;
+  if (!bridge?.isRunning || activeTunnelRunning()) return;
+  tailscaleBootTask = null;
+  void autoStartTunnelOnLaunch();
 }
 
 /**
@@ -943,6 +999,7 @@ async function runTailscaleLogin(binPath: string): Promise<void> {
     };
     pushTailscaleState(true);
     notify('Tailscale 로그인 완료', `${status.publicUrl ?? 'tailnet 주소'} 로 Funnel을 열 수 있습니다.`);
+    autoStartTunnelAfterLogin();
     return;
   }
 
@@ -967,6 +1024,7 @@ async function runTailscaleLogin(binPath: string): Promise<void> {
       };
       pushTailscaleState(true);
       notify('Tailscale 로그인 완료', `${grace.state.publicUrl ?? 'tailnet 주소'} 로 Funnel을 열 수 있습니다.`);
+      autoStartTunnelAfterLogin();
       return;
     }
   }
@@ -1444,6 +1502,8 @@ async function bootstrap(): Promise<void> {
   tailscaleState = { installed: tailscale.found, path: tailscale.path, loggedIn: false, checking: tailscale.found };
 
   bridge = new BridgeServer({
+    // v0.2.6: 로컬 API 는 루프백에만 띄웁니다(같은 와이파이에서 터널 없이 들어오는 길 차단).
+    host: '127.0.0.1',
     port: config.port,
     roots: config.roots,
     execMode: config.execMode,
@@ -1540,9 +1600,15 @@ async function bootstrap(): Promise<void> {
   }
 
   // 설치되어 있으면 부팅 직후 상태(로그인·Funnel 준비)를 새로고침 없이 자동으로 읽습니다.
-  if (tailscale.found && tailscale.path) void watchTailscaleOnBoot(tailscale.path);
+  // v0.2.6: PC 를 처음 켠 직후엔 서비스가 늦게 올라오므로, CLI 경로를 찾을 때까지 조금 기다렸다가
+  // 최대 몇 분간 상태를 다시 읽습니다.
+  void (async () => {
+    const found = await findTailscaleForBoot();
+    if (found.found && found.path) await ensureTailscaleBootWatch(found.path);
+  })();
 
-  // 설정에서 "앱 실행 시 터널 자동 시작"을 켰으면 바로 터널까지 열어 둡니다.
+  // 설정에서 "앱 실행 시 터널 자동 시작"을 켰으면 Tailscale 이 올라오는 대로 바로 터널까지 열어 둡니다.
+  // (wait-tailscale 판단이면 위 boot watch 를 공유해, 준비되는 즉시 켜집니다)
   if (config.autoStartTunnel === true) void autoStartTunnelOnLaunch();
 }
 

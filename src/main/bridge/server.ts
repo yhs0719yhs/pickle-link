@@ -9,6 +9,8 @@ import { once } from 'node:events';
 import { extractBearer, generateToken, hashToken, verifyToken } from '../security/token.js';
 import { PathGuardError, isInside, resolveSafePath } from '../security/paths.js';
 import { isSensitivePath } from '../security/sensitive.js';
+import { hostnameFromUrl, isAllowedHost, isLoopbackHostname } from '../security/host.js';
+import { assertWritableDirectory, openVerifiedRead, writeNewFileExclusive } from '../security/safe-io.js';
 import {
   DEFAULT_EXEC_TIMEOUT_MS,
   DEFAULT_MAX_OUTPUT_BYTES,
@@ -191,12 +193,16 @@ export class BridgeServer {
   private actualPort = 0;
   private startedAt = 0;
   private publicUrl = '';
+  /** Host 헤더로 받아들일 이름 (루프백 + 우리 터널 도메인) */
+  private readonly allowedHosts = new Set<string>();
   private pendingApprovals = new Map<string, { resolve: (v: boolean) => void; timer: NodeJS.Timeout }>();
   private statsValue: ServerStats = { total: 0, denied: 0, lastMs: 0, avgMs: 0 };
   private totalMs = 0;
 
   constructor(options: BridgeServerOptions = {}) {
-    this.host = options.host ?? '127.0.0.1';
+    // v0.2.6: 항상 루프백에만 띄웁니다. `0.0.0.0` 같은 값이 들어와도 무시합니다 —
+    // 그렇게 뜨면 같은 와이파이의 다른 기기가 터널 없이도 들어올 수 있습니다.
+    this.host = isLoopbackHostname(String(options.host ?? '')) ? String(options.host) : '127.0.0.1';
     this.requestedPort = options.port ?? 4587;
     this.roots = [...(options.roots ?? [])];
     this.execMode = options.execMode ?? 'off';
@@ -291,6 +297,28 @@ export class BridgeServer {
 
   setPublicUrl(url: string): void {
     this.publicUrl = url;
+    this.allowTunnelHost(url);
+  }
+
+  /**
+   * 터널 주소의 호스트를 Host 허용 목록에 넣습니다 (v0.2.6).
+   * 터널이 붙기 전에 미리 불러 두면 첫 요청부터 421 로 막히지 않습니다.
+   */
+  allowTunnelHost(url: string): void {
+    const host = hostnameFromUrl(url);
+    if (host) this.allowedHosts.add(host);
+  }
+
+  /** 지금 받아들일 Host 이름들 (테스트·안내용) */
+  get allowedHostnames(): string[] {
+    return [...this.allowedHosts];
+  }
+
+  /** 실제로 바인딩된 주소 (테스트·안내용, 예: 127.0.0.1) */
+  get listeningAddress(): string {
+    const address = this.server?.address();
+    if (!address) return '';
+    return typeof address === 'string' ? address : address.address;
   }
 
   setRoots(roots: string[]): void {
@@ -554,8 +582,29 @@ export class BridgeServer {
     return token !== null && verifyToken(token, this.tokenHash);
   }
 
+  /**
+   * Host 헤더 검사로 DNS 리바인딩을 막습니다 (v0.2.6).
+   * 토큰은 Authorization 헤더로만 받습니다 — 쿼리(`?token=`)로 받으면
+   * Cloudflare 액세스 로그·브라우저 기록·프록시 로그에 그대로 남습니다.
+   */
+  private hostAllowed(req: IncomingMessage): boolean {
+    return isAllowedHost(req.headers.host, this.allowedHosts);
+  }
+
   private async route(req: IncomingMessage, res: ServerResponse, url: URL, ctx: Ctx): Promise<number> {
     const route = url.pathname.replace(/\/+$/, '') || '/';
+
+    // v0.2.6: 우리가 모르는 Host 로 들어온 요청은 인증 전에 거절합니다(DNS 리바인딩 방지).
+    if (!this.hostAllowed(req)) {
+      ctx.summary = `허용되지 않은 Host: ${String(req.headers.host ?? '')}`.slice(0, 180);
+      sendJson(res, 421, {
+        ok: false,
+        error: 'bad_host',
+        message: '이 주소(Host)로는 연결할 수 없습니다. 127.0.0.1 또는 PickleLink 터널 주소로 호출하세요.',
+      });
+      return 421;
+    }
+
 
     if (route === '/health') {
       ctx.summary = '상태 확인';
@@ -716,6 +765,8 @@ export class BridgeServer {
         { method: 'GET', path: '/api/input/displays', desc: '모니터별 DIP·물리 픽셀 크기와 배율 (좌표 환산용)' },
       ],
       notes: [
+        '토큰은 Authorization: Bearer 헤더로만 받습니다. URL 쿼리(?token=)에 담으면 프록시·액세스 로그에 남으므로 거부됩니다.',
+        'Host 헤더가 127.0.0.1 또는 지금 쓴고 있는 터널 주소가 아니면 421로 거부합니다(DNS 리바인딩 방지).',
         '허용 폴더 밖의 경로, .. 탈출, 심볼릭 링크 탈출은 403으로 거부됩니다.',
         '.ssh, .aws, 브라우저 쿠키/비밀번호, 시스템 폴더 등 민감 경로는 항상 차단됩니다.',
         '화면 읽기가 꺼져 있으면 /api/screen 은 403(screen_disabled)을 돌려줍니다.',
@@ -774,26 +825,28 @@ export class BridgeServer {
     const encoding = (url.searchParams.get('encoding') ?? 'utf8').toLowerCase() === 'base64' ? 'base64' : 'utf8';
     const requestedMax = Number(url.searchParams.get('maxBytes') ?? this.maxReadBytes);
     const maxBytes = Number.isFinite(requestedMax) ? Math.min(Math.max(1, requestedMax), this.maxReadBytes) : this.maxReadBytes;
-    const bytesToRead = Math.min(stat.size, maxBytes);
 
+    // v0.2.6: 검사한 경로를 그대로 열지 않고, 연 뒤에 최종 경로·파일 동일성을 다시 확인합니다(TOCTOU).
+    const opened = openVerifiedRead(target, this.roots, { platform: this.platform });
+    const bytesToRead = Math.min(opened.size, maxBytes);
     const buffer = Buffer.alloc(bytesToRead);
-    const fd = fs.openSync(target, 'r');
     try {
-      fs.readSync(fd, buffer, 0, bytesToRead, 0);
+      if (bytesToRead > 0) fs.readSync(opened.fd, buffer, 0, bytesToRead, 0);
     } finally {
-      fs.closeSync(fd);
+      opened.close();
     }
+    const size = opened.size;
     ctx.summary = `파일 읽기: ${target}`;
     this.activity('files', `파일 읽기 · ${target}`);
     sendJson(res, 200, {
       ok: true,
       path: target,
-      size: stat.size,
+      size,
       bytesRead: bytesToRead,
-      truncated: stat.size > bytesToRead,
+      truncated: size > bytesToRead,
       encoding,
       content: encoding === 'base64' ? buffer.toString('base64') : buffer.toString('utf8'),
-      mtimeMs: stat.mtimeMs,
+      mtimeMs: opened.mtimeMs,
     });
     return 200;
   }
@@ -808,8 +861,12 @@ export class BridgeServer {
       return 400;
     }
     const requested = Number(url.searchParams.get('maxBytes') ?? stat.size);
-    const bytesToSend = Number.isFinite(requested) && requested > 0 ? Math.min(stat.size, Math.floor(requested)) : stat.size;
-    const truncated = bytesToSend < stat.size;
+    // v0.2.6: 검사한 경로를 그대로 열지 않고, 연 뒤에 최종 경로·파일 동일성을 다시 확인합니다(TOCTOU).
+    // 헤더를 보내기 전에 열어서, 거부되면 깔끔한 403 응답이 나가게 합니다.
+    const opened = openVerifiedRead(target, this.roots, { platform: this.platform });
+    const size = opened.size;
+    const bytesToSend = Number.isFinite(requested) && requested > 0 ? Math.min(size, Math.floor(requested)) : size;
+    const truncated = bytesToSend < size;
 
     ctx.summary = `파일 원본 전송: ${target} (${bytesToSend}B${truncated ? ', 일부' : ''})`;
     this.activity('files', `파일 전송 · ${path.basename(target)}`);
@@ -821,17 +878,23 @@ export class BridgeServer {
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('Content-Length', String(bytesToSend));
     res.setHeader('X-PickleLink-Path', encodeURIComponent(target));
-    res.setHeader('X-PickleLink-Size', String(stat.size));
+    res.setHeader('X-PickleLink-Size', String(size));
     res.setHeader('X-PickleLink-Truncated', truncated ? '1' : '0');
     if (url.searchParams.get('download') === '1') res.setHeader('Content-Disposition', contentDisposition(name));
 
     if (bytesToSend === 0) {
+      opened.close();
       res.end();
       return 200;
     }
 
     await new Promise<void>((resolve, reject) => {
-      const stream = fs.createReadStream(target, { start: 0, end: bytesToSend - 1 });
+      const stream = fs.createReadStream(target, {
+        fd: opened.fd,
+        start: 0,
+        end: bytesToSend - 1,
+        autoClose: true,
+      });
       stream.on('error', (error) => {
         if (!res.writableEnded) res.destroy(error);
         reject(error);
@@ -876,9 +939,13 @@ export class BridgeServer {
       }
       fs.mkdirSync(dir, { recursive: true });
     }
+    // v0.2.6: 쓰기 직전에 상위 폴더가 여전히 허용 폴더 안인지 확인합니다(TOCTOU).
+    const dirReal = assertWritableDirectory(dir, this.roots, { platform: this.platform });
     const tmp = path.join(dir, `.picklelink-tmp-${randomUUID()}`);
     try {
-      fs.writeFileSync(tmp, data, { mode: 0o600 });
+      // wx(O_CREAT|O_EXCL): 같은 이름의 링크·파일이 있으면 따라가지 않고 실패합니다.
+      writeNewFileExclusive(tmp, data, 0o600);
+      assertWritableDirectory(dir, this.roots, { platform: this.platform, expectedReal: dirReal });
       fs.renameSync(tmp, target);
     } catch (error) {
       try {
@@ -911,6 +978,8 @@ export class BridgeServer {
       }
       fs.mkdirSync(dir, { recursive: true });
     }
+    // v0.2.6: 임시 파일을 만들기 전과 rename 직전에 상위 폴더를 다시 확인합니다(TOCTOU).
+    const dirReal = assertWritableDirectory(dir, this.roots, { platform: this.platform });
 
     const limit = this.maxRawWriteBytes;
     let written = 0;
@@ -918,7 +987,7 @@ export class BridgeServer {
     let tooLarge = false;
 
     const tmp = path.join(dir, `.picklelink-tmp-${randomUUID()}`);
-    const stream = fs.createWriteStream(tmp, { mode: 0o600 });
+    const stream = fs.createWriteStream(tmp, { mode: 0o600, flags: 'wx' });
     try {
       for await (const chunk of req) {
         const buf = chunk as Buffer;
@@ -955,6 +1024,7 @@ export class BridgeServer {
     }
     const bytesWritten = kept;
     try {
+      assertWritableDirectory(dir, this.roots, { platform: this.platform, expectedReal: dirReal });
       fs.renameSync(tmp, target);
     } catch (error) {
       await fsp.rm(tmp, { force: true }).catch(() => undefined);

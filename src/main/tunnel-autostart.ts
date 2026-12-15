@@ -94,3 +94,50 @@ export function tailscaleAutoStartNotice(state?: Partial<TailscaleState> | null)
   }
   return '앱 실행 시 자동 시작: Tailscale이 아직 준비되지 않아 Funnel을 열지 않았습니다. 연결 탭에서 상태를 확인해 주세요.';
 }
+
+/**
+ * 부팅 직후 Tailscale 을 오래 기다렸는데도 연결되지 않았을 때의 안내 (v0.2.6).
+ * "조금 있다 확인해서 자동으로 켜기"를 위해 기다린 시간을 그대로 보여줍니다.
+ */
+export function tailscaleBootTimeoutNotice(state?: Partial<TailscaleState> | null, waitedMinutes = 5): string {
+  if (state?.loggedIn) return '';
+  if (!state?.installed) return tailscaleAutoStartNotice(state);
+  const backend = String(state?.backendState ?? '').toLowerCase();
+  if (backend === 'needslogin' || backend === 'nostate' || backend === 'needsmachineauth') {
+    return tailscaleAutoStartNotice(state);
+  }
+  return `앱 실행 시 자동 시작: ${waitedMinutes}분 동안 Tailscale이 올라오기를 기다렸지만 연결되지 않아 Funnel을 열지 않았습니다. 연결 탭에서 상태를 확인하거나 "Tailscale 로그인"을 눌러 주세요.`;
+}
+
+/** 기다린 뒤 터널을 열지 판단합니다 (v0.2.6) — 기다리는 동안 설정이 꺼졌거나 터널이 이미 켜졌을 수 있습니다. */
+export interface AfterWaitInput {
+  enabled: boolean;
+  alreadyRunning: boolean;
+  loggedIn: boolean;
+  state?: Partial<TailscaleState> | null;
+  waitedMinutes?: number;
+}
+
+export type AfterWaitPlan = { start: true } | { start: false; notice?: string };
+
+export function planAutoStartAfterWait(input: AfterWaitInput): AfterWaitPlan {
+  if (!input.enabled) return { start: false };
+  if (input.alreadyRunning) return { start: false };
+  if (input.loggedIn) return { start: true };
+  return { start: false, notice: tailscaleBootTimeoutNotice(input.state, input.waitedMinutes) };
+}
+
+/**
+ * 자동 시작 실패 시 재시도 간격 (v0.2.6).
+ * 부팅 직후엔 `tailscale funnel` 명령이 서비스 준비 직후라 잠깐 실패할 수 있습니다.
+ */
+export const AUTOSTART_RETRY_DELAYS_MS = [5_000, 15_000, 30_000];
+
+/** 재시도 계획: 실패한 횟수(0부터)와 안내를 봅니다. */
+export function autoStartRetryPlan(
+  attempt: number,
+  delays: number[] = AUTOSTART_RETRY_DELAYS_MS,
+): { retry: boolean; delayMs: number } {
+  if (attempt < 0 || attempt >= delays.length) return { retry: false, delayMs: 0 };
+  return { retry: true, delayMs: delays[attempt] ?? 0 };
+}

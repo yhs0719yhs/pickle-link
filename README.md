@@ -10,6 +10,22 @@ PickleLink는 내 컴퓨터에서만 열리는 작은 로컬 API를 만들고, C
 
 ---
 
+## v0.2.6 에서 달라진 것
+
+보안 리뷰(디스콰이엇 댓글)에서 지적받은 네 가지와, "컴퓨터를 켜면 Tailscale이 늦게 올라와 자동 시작이 안 되던" 문제를 고쳤습니다.
+
+| 항목 | 내용 |
+| --- | --- |
+| **symlink TOCTOU 차단** | realpath로 검사한 경로를 그대로 열면 검사와 open 사이에 링크를 바꿔치기해 허용 폴더 밖 파일을 열 수 있었습니다. 이제 `O_NOFOLLOW`로 열고(가능한 플랫폼), **연 뒤에** 최종 경로를 다시 확인하고, fd의 실제 파일(dev·ino)이 경로의 파일과 같은지까지 비교합니다. 검사 중에 바뀐 것이 확인되면 내용을 읽기 전에 403으로 거부합니다(읽기·원본 스트리밍·쓰기 모두). 쓰기는 `wx`(O_CREAT\|O_EXCL)로 임시 파일을 만들고 rename 직전에 상위 폴더를 다시 확인합니다. |
+| **Windows 경로 별칭 정규화** | `\\\\?\\C:`, `\\\\.\\C:` 같은 네임스페이스·장치 경로는 OS가 `..` 해석을 건너뛰어 문자열 검사를 우회합니다. 이제 이런 입력은 400으로 거부하고, 비교는 접두사 제거·구분자 통일·대소문자 무시·끝 점/공백 제거 뒤에 합니다. 8.3 단축명(`ADMINI~1`)은 파일시스템 별칭이라 문자열로 풀 수 없으므로, 실제로 존재하는 경로는 `realpath`(Windows는 GetFinalPathNameByHandle)로 **긴 이름**을 얻어 비교합니다. 덕분에 긴 경로에서 realpath가 `\\\\?\\`를 붙여 돌려줘도 "허용 폴더 밖"으로 잘못 거부하지 않고, 민감 경로(.ssh·C:\\Windows 등) 검사도 별칭에 속지 않습니다. |
+| **Host 헤더 검사 · 토큰은 헤더로만** | 토큰은 `Authorization: Bearer` 헤더로만 받습니다(`?token=` 쿼리는 401). 그리고 `Host`가 `127.0.0.1`·`localhost` 또는 **지금 쓰는 터널 주소**가 아니면 인증 전에 **421**로 거부합니다 — 악성 페이지가 도메인을 127.0.0.1로 해석시키는 DNS 리바인딩을 막습니다. 터널 주소는 연결 시 자동으로 허용 목록에 들어갑니다. |
+| **127.0.0.1 고정 바인딩** | 로컬 API는 항상 루프백에만 띄웁니다. 설정·환경에서 `0.0.0.0` 같은 값이 들어와도 무시하고 `127.0.0.1`로 고정합니다(같은 와이파이에서 터널 없이 들어오는 길 차단). |
+| **부팅 직후 Tailscale 대기 → 자동 시작** | PC를 처음 켜면 `tailscaled` 서비스가 늦게 올라와 상태 조회가 실패하거나 `NoState`가 됩니다. 이제 **최대 5분** 동안 1초→30초 백오프로 다시 확인하고, `Running`(로그인됨)이 되면 **앱 실행 시 터널 자동 시작** 설정에 따라 Funnel을 그때 자동으로 켭니다. 초반 60초는 `NoState`·`NeedsLogin`도 "서비스 기동 중"으로 보고 기다리며, 끝내 안 되면 몇 분 기다렸는지 한 줄로 알려줍니다(오류 팝업 없음). Funnel 명령이 서비스 준비 직후 잠깐 실패하면 5·15·30초로 몇 번 더 시도합니다. |
+
+테스트는 219 → **268개**로 늘었습니다(`tests/path-hardening`·`safe-io`·`server-hardening`·`tailscale-boot` 추가).
+
+---
+
 ## v0.2.5 에서 달라진 것
 
 | 항목 | 내용 |
@@ -126,7 +142,9 @@ PickleLink는 "편의를 위해 PC를 열어주는 앱"이 아니라, **열어�
 
 - **Bearer 토큰 인증**: 256비트 랜덤 토큰(`pk_…`). 디스크에는 SHA-256 해시와 OS 암호화(Windows DPAPI / macOS Keychain)된 암호문만 저장하고, 평문은 메모리에만 둡니다. 앱에서 토큰 재발급·폐기 가능.
 - **터널 토큰 보호**: Cloudflare 고정 터널의 터널 토큰도 OS 암호화 암호문만 저장합니다. 화면에는 앞 4·뒤 4글자만 보이고, cloudflared 로그·오류 메시지에서는 평문을 마스킹합니다.
-- **경로 화이트리스트**: 허용 폴더 밖 경로, `..` 탈출, URL 인코딩(`%2e%2e`) 및 이중 인코딩 우회, 심볼릭 링크 탈출(`realpath` 기준)을 모두 거부합니다. Windows/macOS는 대소문자까지 정규화해 비교합니다.
+- **경로 화이트리스트**: 허용 폴더 밖 경로, `..` 탈출, URL 인코딩(`%2e%2e`) 및 이중 인코딩 우회, 심볼릭 링크 탈출(`realpath` 기준)을 모두 거부합니다. Windows/macOS는 대소문자까지 정규화해 비교하고, Windows의 `\\?\C:`·`\\.\C:` 같은 장치·네임스페이스 경로는 입력 단계에서 거부합니다.
+- **검사 후 바꿔치기(TOCTOU) 방지**: 검사한 경로를 그대로 열지 않고 `O_NOFOLLOW`로 열고, 연 뒤에 최종 경로와 파일 동일성(dev·ino)을 다시 확인합니다. 바뀐 것이 확인되면 내용을 읽기 전에 거부합니다. 쓰기는 `wx`로 임시 파일을 만들고 rename 직전에 상위 폴더를 다시 확인합니다.
+- **토큰은 헤더로만 · Host 검사**: `Authorization: Bearer` 헤더만 인정합니다(쿼리 금지). `Host`가 루프백이나 현재 터널 주소가 아니면 421로 거부해 DNS 리바인딩을 막습니다.
 - **민감 경로 기본 차단**: `.ssh`, `.aws`, `.gnupg`, `.kube`, `.docker`, `.azure`, `.npmrc`, `.pypirc`, `.netrc`, SSH 개인키, 브라우저 쿠키·비밀번호(`Login Data`, `Cookies`, `Web Data`, `Local State`, `key4.db`), `C:\Windows`·`System32`, macOS `Keychains`, POSIX `/etc`·`/root`·`/proc`·`/sys` 등.
 - **화면 읽기 기본 OFF**: 켜지 않으면 `/api/screen` 은 `403 screen_disabled`. 켜고 끄는 즉시 반영되고 트레이에서도 토글됩니다. Windows 잠금 화면·절전 상태는 OS가 검은 화면만 주므로 캡처되지 않습니다.
 - **화면 조작 기본 OFF**: 켜지 않으면 `/api/input/*` 은 `403 input_disabled`. 토큰이 있어도 앱에서 허용해야만 마우스·키보드가 움직입니다. 키보드로 입력한 글자 내용은 로그·알림에 남기지 않고 길이만 기록합니다. 껐다 켜면 상주 PowerShell 도우미도 내려놓습니다.
@@ -270,14 +288,17 @@ src/
     updater.ts          electron-updater (GitHub Release) 자동 업데이트
     security/token.ts   토큰 생성·해시·상수시간 비교
     security/paths.ts   경로 화이트리스트·심볼릭 링크 방어
+    security/win-path.ts Windows 경로 별칭(`\\\\?\\`·대소문자·끝 점/공백) 정규화
     security/sensitive.ts 민감 경로 정책
+    security/host.ts    Host 헤더 검사(DNS 리바인딩 방지)
+    security/safe-io.ts 열기 후 재확인(TOCTOU)·안전한 쓰기(wx)
     cloudflared.ts      바이너리 탐색·다운로드·Quick Tunnel (auto 기본 · 자동 폴백)
     tunnel-modes.ts     터널 방식 검증·인자 생성·토큰 마스킹·Tailscale 상태 파싱 (순수 함수)
     named-tunnel.ts     Cloudflare Named Tunnel 실행 (토큰 로그 비노출)
     tailscale.ts        Tailscale CLI 탐색·Funnel 열기/내리기·Funnel 활성화 URL 파싱
-    tailscale-watch.ts  부팅 직후 Tailscale 상태 재조회 (Starting·서비스 기동 중이면 잠깐 기다림)
+    tailscale-watch.ts  부팅 직후 Tailscale 상태 재조회 (5분 백오프 대기·준비되면 ready)
     tailscale-setup.ts  Tailscale 원클릭 설치(winget)·로그인(tailscale up) 실행기·완료 폴링
-    tunnel-autostart.ts 앱 실행 시 터널 자동 시작 판단 (방식별 준비물 확인·건너뛴 이유 안내)
+    tunnel-autostart.ts 앱 실행 시 터널 자동 시작 판단 (방식별 준비물 확인·건너뛴 이유 안내·재시도)
     config.ts           설정 저장 (0600)
   preload/              contextBridge API (index, overlay)
   renderer/             React + Tailwind UI (온보딩 · 대시보드 · 오버레이)
@@ -290,8 +311,8 @@ tests/                  Vitest
 ### 릴리즈
 
 ```bash
-npm version 0.2.5 --no-git-tag-version   # package.json 버전
-git tag v0.2.5 && git push origin main v0.2.5
+npm version 0.2.6 --no-git-tag-version   # package.json 버전
+git tag v0.2.6 && git push origin main v0.2.6
 ```
 
 태그를 푸시하면 GitHub Actions가 `ubuntu-latest`에서 타입체크·테스트·빌드를 검증하고, `windows-latest`에서 NSIS 설치판과 포터블 `.exe`, `latest.yml`(자동 업데이트 메타데이터)을 만들어 Release에 업로드합니다. 이미 설치한 앱은 다음 실행 때 새 버전을 감지합니다.

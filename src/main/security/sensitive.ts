@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { stripWindowsNamespace } from './win-path.js';
 
 /** Directory / file names that must never be exposed through the bridge. */
 const BLOCKED_SEGMENTS = new Set(
@@ -59,15 +60,24 @@ const BLOCKED_PREFIXES_DARWIN = ['/system', '/library/keychains', '/private/var/
 
 const BLOCKED_WIN_ROOTS = ['c:\\windows', 'c:\\programdata\\microsoft\\crypto', 'c:\\$recycle.bin'];
 
-function cleanSegments(input: string): string[] {
-  return input
+function cleanSegments(input: string, platform: NodeJS.Platform = process.platform): string[] {
+  return stripWindowsNamespace(input)
     .replace(/\\/g, '/')
     .split('/')
-    .filter((s) => s.length > 0);
+    .map((s) => (platform === 'win32' ? s.replace(/[. ]+$/, '') : s))
+    .filter((s) => s.length > 0)
+    .map((s) => s.toLowerCase());
 }
 
-function normalizeForCompare(input: string): string {
-  return input.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+function normalizeForCompare(input: string, platform: NodeJS.Platform = process.platform): string {
+  const raw = stripWindowsNamespace(input).replace(/\\/g, '/');
+  const segments = raw
+    .split('/')
+    .map((s) => (platform === 'win32' ? s.replace(/[. ]+$/, '') : s))
+    .filter((s) => s.length > 0)
+    .map((s) => s.toLowerCase());
+  const joined = segments.join('/');
+  return raw.startsWith('/') ? `/${joined}` : joined;
 }
 
 /**
@@ -92,14 +102,14 @@ export function isSensitivePath(absPath: string, platform: NodeJS.Platform = pro
   }
 
   if (platform === 'win32') {
-    const lower = normalizeForCompare(absPath);
+    const lower = normalizeForCompare(absPath, platform);
     for (const prefix of BLOCKED_WIN_ROOTS) {
       if (lower === prefix || lower.startsWith(`${prefix}/`)) return true;
     }
     return false;
   }
 
-  const lower = normalizeForCompare(absPath);
+  const lower = normalizeForCompare(absPath, platform);
   for (const prefix of BLOCKED_PREFIXES_POSIX) {
     if (lower === prefix || lower.startsWith(`${prefix}/`)) return true;
   }
