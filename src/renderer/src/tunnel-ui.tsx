@@ -61,10 +61,15 @@ export function TailscaleSetup({ state, onToast, compact = false }: { state: App
     { label: 'tailnet 주소', value: ts?.publicUrl ?? ts?.dnsName ?? '—', ok: Boolean(ts?.publicUrl) },
   ];
 
-  const run = async (key: 'install' | 'login' | 'check', fn: () => Promise<{ ok?: boolean; message: string }>) => {
+  const run = async (
+    key: 'install' | 'login' | 'check',
+    fn: () => Promise<{ ok?: boolean; message: string; manual?: boolean; downloadUrl?: string; authUrl?: string }>,
+  ) => {
     setWorking(key);
     try {
       const result = await fn();
+      // 원클릭 설치를 쓸 수 없는 OS(macOS·Linux·winget 없음)에서는 공식 다운로드 페이지를 바로 열어 줍니다.
+      if (key === 'install' && result.manual && result.downloadUrl) void api.openExternal(result.downloadUrl);
       onToast(result.message);
     } catch (error) {
       onToast(error instanceof Error ? error.message : 'Tailscale 작업에 실패했습니다.');
@@ -95,11 +100,17 @@ export function TailscaleSetup({ state, onToast, compact = false }: { state: App
           <button
             type="button"
             className="btn-primary !py-1.5 !text-[11.5px]"
-            disabled={installing || platform !== 'win32'}
+            disabled={installing || (platform !== 'win32' && platform !== 'darwin')}
             onClick={() => void run('install', () => api.installTailscale())}
-            title={platform === 'win32' ? 'winget으로 Tailscale을 설치합니다' : 'Windows에서만 원클릭 설치를 지원합니다'}
+            title={
+              platform === 'win32'
+                ? 'winget으로 Tailscale을 설치합니다'
+                : platform === 'darwin'
+                  ? 'Tailscale 공식 macOS 앱 다운로드 페이지를 엽니다'
+                  : 'Windows에서만 원클릭 설치를 지원합니다'
+            }
           >
-            {installing ? '설치 중…' : 'Tailscale 설치'}
+            {installing ? '설치 중…' : platform === 'darwin' ? 'Tailscale 다운로드' : 'Tailscale 설치'}
           </button>
         )}
         {stage === 'login' && !checkingStage && (
@@ -201,9 +212,20 @@ export function TailscaleSetup({ state, onToast, compact = false }: { state: App
 
       {!compact && (
         <p className="text-[10.5px] leading-relaxed text-slate-500">
-          Windows에서는 <code className="mono text-slate-300">winget</code>으로 설치하고(권한 확인 창이 한 번 뜹니다), 설치만 되어 있으면
-          <code className="mono text-slate-300"> tailscale up</code> 으로 로그인해 브라우저 인증만 마치면 됩니다. Funnel은 tailnet에서 HTTPS
-          인증서와 funnel 노드 허용이 켜져 있어야 열립니다.
+          {platform === 'darwin' ? (
+            <>
+              macOS에서는 Tailscale 공식 앱(<code className="mono text-slate-300">/Applications/Tailscale.app</code> 안의 CLI를 자동으로
+              찾습니다) 또는 Homebrew(<code className="mono text-slate-300">brew install tailscale</code>)로 설치한 뒤, 메뉴 막대 앱에서
+              로그인해 주세요. 설치만 되어 있으면 <code className="mono text-slate-300">tailscale up</code> 으로 로그인해 브라우저 인증만
+              마치면 됩니다. Funnel은 tailnet에서 HTTPS 인증서와 funnel 노드 허용이 켜져 있어야 열립니다.
+            </>
+          ) : (
+            <>
+              Windows에서는 <code className="mono text-slate-300">winget</code>으로 설치하고(권한 확인 창이 한 번 뜹니다), 설치만 되어 있으면
+              <code className="mono text-slate-300"> tailscale up</code> 으로 로그인해 브라우저 인증만 마치면 됩니다. Funnel은 tailnet에서 HTTPS
+              인증서와 funnel 노드 허용이 켜져 있어야 열립니다.
+            </>
+          )}
         </p>
       )}
     </div>

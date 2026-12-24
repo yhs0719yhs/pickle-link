@@ -10,6 +10,22 @@ PickleLink는 내 컴퓨터에서만 열리는 작은 로컬 API를 만들고, C
 
 ---
 
+## v0.2.7 에서 달라진 것
+
+**macOS 미서명 빌드(DMG · ZIP, arm64 + x64)** 와 macOS 분기 처리를 추가했습니다.
+
+| 항목 | 내용 |
+| --- | --- |
+| **macOS 설치 파일** | GitHub Actions `macos-latest` 잡이 Apple Silicon(`arm64`)·Intel(`x64`)용 `PickleLink-<버전>-arm64.dmg` / `-x64.dmg` 와 `.zip`, `latest-mac.yml` 을 만들어 Release에 올립니다. Developer ID 서명·공증 없이 `identity: null` 로 빌드하고, 패키징 직후 `codesign --sign -`(ad-hoc 서명)만 해 Apple Silicon 에서 "손상되었습니다"로 막히지 않게 했습니다. |
+| **macOS Tailscale 연동** | CLI 탐색에 `/Applications/Tailscale.app/Contents/MacOS/Tailscale` · `/opt/homebrew/bin/tailscale` · `/usr/local/bin/tailscale` · `~/bin` · `~/.local/bin` 을 추가했습니다(Finder 로 켠 앱의 좁은 `PATH` 대비). macOS 오류 안내는 Tailscale 메뉴 막대 앱·공식 다운로드 페이지(`tailscale.com/download/mac`)를 가리키고, 설치 버튼은 "Tailscale 다운로드"로 바뀌어 공식 페이지를 엽니다. |
+| **로그인 시 자동 실행** | `~/Library/LaunchAgents/app.picklelink.desktop.plist` 에 `ProgramArguments`(`PickleLink` + `--hidden`)를 써서 다음 로그인부터 트레이에서 조용히 시작합니다(`openAsHidden` 은 macOS 13+ 에서 무시됨). Windows 레지스트리 방식과 같은 규칙으로 파일을 다시 읽어 실제 등록 여부를 확인합니다. |
+| **자동 업데이트 안전 처리** | 미서명 macOS 빌드는 Squirrel.Mac 코드 서명 제한으로 자동 업데이트를 쓸 수 없어, 앱이 오류로 죽지 않고 "Releases에서 새 `.dmg`를 내려받아 바꿔 주세요" 안내만 표시합니다. |
+| **macOS 권한 안내** | 화면 기록 권한 상태(`systemPreferences.getMediaAccessStatus('screen')`)를 읽어 시스템 설정 → 개인정보 보호 및 보안 → 화면 기록에서 허용하도록 안내합니다. 원격 마우스·키보드 조작은 전처럼 Windows 전용이며 macOS에서는 크래시 없이 미지원으로 표시됩니다. |
+
+테스트는 268 → **280개**로 늘었습니다(`tests/macos.test.ts` 추가).
+
+---
+
 ## v0.2.6 에서 달라진 것
 
 보안 리뷰(디스콰이엇 댓글)에서 지적받은 네 가지와, "컴퓨터를 켜면 Tailscale이 늦게 올라와 자동 시작이 안 되던" 문제를 고쳤습니다.
@@ -164,7 +180,25 @@ PickleLink는 "편의를 위해 PC를 열어주는 앱"이 아니라, **열어�
 2. 실행하면 **4단계 온보딩**이 시작됩니다.
 3. SmartScreen 경고가 뜨면 "추가 정보 → 실행"을 선택하세요. (코드 서명 인증서가 없는 개인 빌드입니다.)
 
-macOS/Linux는 소스에서 빌드할 수 있습니다(아래 참고). Windows용 cloudflared는 앱이 공식 릴리즈에서 자동으로 내려받습니다.
+Linux는 소스에서 빌드할 수 있습니다(아래 참고). Windows용 cloudflared는 앱이 공식 릴리즈에서 자동으로 내려받습니다.
+
+---
+
+## 설치 (macOS · 미서명 빌드)
+
+1. [Releases](https://github.com/yhs0719yhs/pickle-link/releases) 에서 내려받습니다.
+   - Apple Silicon(M1 이상): `PickleLink-<버전>-arm64.dmg` (또는 `-arm64.zip`)
+   - Intel Mac: `PickleLink-<버전>-x64.dmg` (또는 `-x64.zip`)
+2. `.dmg` 를 열고 `PickleLink` 를 `Applications` 폴더로 끌어다 넣습니다.
+3. 이 빌드는 **미서명**(Developer ID 서명·공증 없이 ad-hoc 서명만)이라 첫 실행 때 Gatekeeper 가 "개발자를 확인할 수 없음"으로 막습니다. 아래 둘 중 하나로 엽니다.
+   - 터미널: `xattr -cr /Applications/PickleLink.app` 실행 후 앱 열기
+   - 또는 `시스템 설정 → 개인정보 보호 및 보안` 아래 차단된 PickleLink 항목의 **확인 없이 열기** → 다시 실행
+4. **권한**
+   - **화면 기록**: 화면 읽기를 쓰려면 `시스템 설정 → 개인정보 보호 및 보안 → 화면 기록` 에서 PickleLink 를 켜고 앱을 다시 켭니다.
+   - **접근성(손쉬운 사용)**: 원격 마우스·키보드 조작은 Windows 전용이라 macOS 에서는 필요하지 않습니다.
+5. **Tailscale Funnel** 은 Tailscale 공식 macOS 앱(또는 `brew install --cask tailscale`)을 설치하면 앱 번들 안의 CLI(`/Applications/Tailscale.app/Contents/MacOS/Tailscale`)를 자동으로 찾습니다. Homebrew CLI(`/opt/homebrew/bin/tailscale` 등)도 지원합니다.
+6. **로그인 시 자동 실행** 을 켜면 `~/Library/LaunchAgents/app.picklelink.desktop.plist` 에 등록되고 다음 로그인부터 창 없이(트레이) 시작합니다.
+7. 미서명 macOS 빌드는 자동 업데이트를 쓸 수 없어 대시보드에 **수동 다운로드 안내**만 표시됩니다. 새 버전은 Releases 에서 `.dmg` 를 내려받아 `Applications` 의 `PickleLink.app` 을 바꿔 주세요.
 
 ---
 
@@ -311,11 +345,13 @@ tests/                  Vitest
 ### 릴리즈
 
 ```bash
-npm version 0.2.6 --no-git-tag-version   # package.json 버전
-git tag v0.2.6 && git push origin main v0.2.6
+npm version 0.2.7 --no-git-tag-version   # package.json 버전
+git tag v0.2.7 && git push origin main v0.2.7
 ```
 
-태그를 푸시하면 GitHub Actions가 `ubuntu-latest`에서 타입체크·테스트·빌드를 검증하고, `windows-latest`에서 NSIS 설치판과 포터블 `.exe`, `latest.yml`(자동 업데이트 메타데이터)을 만들어 Release에 업로드합니다. 이미 설치한 앱은 다음 실행 때 새 버전을 감지합니다.
+태그를 푸시하면 GitHub Actions가 `ubuntu-latest`에서 타입체크·테스트·빌드를 검증하고, `windows-latest`에서 NSIS 설치판과 포터블 `.exe`, `latest.yml`(자동 업데이트 메타데이터)을, `macos-latest`에서 미서명 macOS `.dmg`·`.zip`(arm64·x64)과 `latest-mac.yml`을 만들어 Release에 업로드합니다. 이미 설치한 Windows 앱은 다음 실행 때 새 버전을 감지합니다.
+
+로컬 macOS 에서는 `npm run dist:mac` 으로 같은 미서명 빌드를 만들 수 있습니다(`CSC_IDENTITY_AUTO_DISCOVERY=false`).
 
 ---
 
@@ -325,7 +361,8 @@ git tag v0.2.6 && git push origin main v0.2.6
 - PC가 켜져 있고 PickleLink가 실행 중일 때만 연결됩니다.
 - 서버는 `127.0.0.1`에만 바인딩되므로 LAN의 다른 기기에서는 직접 접근할 수 없습니다.
 - 화면 읽기는 Windows 잠금 화면(`Win+L`)·절전 상태에서 캡처되지 않습니다. macOS는 시스템 설정의 "화면 기록" 권한이 필요합니다.
-- 화면 조작(원격 마우스·키보드)은 Windows에서만 동작합니다. 관리자 권한으로 실행 중인 창에는 일반 권한 앱이 입력을 넣을 수 없고(UIPI), 잠금 화면에서는 동작하지 않습니다.
+- macOS 빌드는 미서명(ad-hoc 서명만)이라 첫 실행 때 Gatekeeper 경고가 뜨며(위 `xattr -cr` 안내 참고), 자동 업데이트를 지원하지 않아 새 버전을 Releases 에서 직접 내려받아야 합니다.
+- 화면 조작(원격 마우스·키보드)은 Windows에서만 동작합니다. macOS·Linux 에서는 미지원으로 표시됩니다. 관리자 권한으로 실행 중인 창에는 일반 권한 앱이 입력을 넣을 수 없고(UIPI), 잠금 화면에서는 동작하지 않습니다.
 - 포터블 실행판은 자동 업데이트 대상이 아닙니다(설치판 사용 권장).
 - 상주 셸 세션은 5분간 명령이 없으면 스스로 정리되고, 다음 요청 때 다시 만들어집니다.
 - 명령 실행은 셸을 통해 이뤄집니다. "자동 실행" 모드는 신뢰하는 작업에만 잠시 사용하세요.

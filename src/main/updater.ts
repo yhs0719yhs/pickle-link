@@ -1,5 +1,6 @@
 import { app } from 'electron';
 import type { UpdateState } from '../shared/types.js';
+import { updateSupport } from './update-policy.js';
 
 type UpdaterModule = typeof import('electron-updater');
 
@@ -20,7 +21,8 @@ function loadUpdater(): UpdaterModule | null {
  * - 설치판(NSIS): 새 버전을 감지하면 대시보드에 "새 버전 vX.Y.Z" 카드가 뜨고,
  *   원클릭으로 내려받아 재시작하며 설치합니다.
  * - 포터블 실행판: 스스로 설치할 수 없으므로 확인만 하고 새 설치판 링크를 안내합니다.
- * - 개발 빌드: 확인하지 않습니다.
+ * - macOS 미서명 빌드·개발 빌드: 자동 업데이트 없이 안내만 보여줍니다(앱이 죽지 않게).
+ *   지원 여부 판단은 update-policy.ts 의 updateSupport 로 뺐습니다.
  */
 export class UpdateController {
   private state: UpdateState;
@@ -42,15 +44,9 @@ export class UpdateController {
   /** 앱 시작 후 한 번 호출. 자동 확인이 켜져 있으면 잠시 뒤 첫 확인을 합니다. */
   init(): void {
     const portable = Boolean(process.env.PORTABLE_EXECUTABLE_DIR);
-    if (!app.isPackaged) {
-      this.set({ status: 'unsupported', note: '개발 빌드에서는 자동 업데이트를 확인하지 않습니다.' });
-      return;
-    }
-    if (portable && process.platform === 'win32') {
-      this.set({
-        status: 'unsupported',
-        note: '포터블 실행판은 스스로 업데이트할 수 없습니다. 설치판(.exe)을 쓰면 새 버전을 원클릭으로 받습니다.',
-      });
+    const support = updateSupport({ platform: process.platform, isPackaged: app.isPackaged, portable });
+    if (!support.supported) {
+      this.set({ status: 'unsupported', note: support.note });
       return;
     }
     const mod = loadUpdater();

@@ -1,6 +1,6 @@
 {
   "name": "pickle-link",
-  "version": "0.2.6",
+  "version": "0.2.7",
   "private": true,
   "description": "PickleLink — 클라우드 AI 피클(Pickle)과 내 PC를 안전하게 잇는 데스크톱 브리지",
   "author": {
@@ -20,7 +20,8 @@
     "start": "electron .",
     "pack": "npm run build && electron-builder --dir",
     "dist:win": "npm run build && electron-builder --win nsis portable",
-    "dist:linux": "npm run build && electron-builder --linux AppImage"
+    "dist:linux": "npm run build && electron-builder --linux AppImage",
+    "dist:mac": "npm run build && CSC_IDENTITY_AUTO_DISCOVERY=false electron-builder --mac dmg zip"
   },
   "dependencies": {
     "electron-updater": "^6.8.11"

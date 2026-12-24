@@ -1,4 +1,4 @@
-import { app, BrowserWindow, Tray, Menu, ipcMain, dialog, clipboard, nativeImage, safeStorage, shell, screen } from 'electron';
+import { app, BrowserWindow, Tray, Menu, ipcMain, dialog, clipboard, nativeImage, safeStorage, shell, screen, systemPreferences } from 'electron';
 import path from 'node:path';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -9,9 +9,8 @@ import { TailscaleTunnel, findTailscale, readTailscaleStatus, runTailscaleComman
 import { TailscaleSetupRunner, waitForTailscaleRunning } from './tailscale-setup.js';
 import { waitForTailscaleReady, BOOT_TAILSCALE_WINDOW_MS } from './tailscale-watch.js';
 import { planAutoStart, planAutoStartAfterWait, autoStartRetryPlan, tailscaleAutoStartNotice, tailscaleBootTimeoutNotice } from './tunnel-autostart.js';
-import { extractTailscaleAuthUrl, tailscaleDownloadUrl } from '../shared/tailscale.js';
+import { extractTailscaleAuthUrl, tailscaleDownloadUrl, tailscaleInstallHint, tailscaleManualInstallHint } from '../shared/tailscale.js';
 import {
-  TAILSCALE_INSTALL_HINT,
   TAILSCALE_LOGIN_HINT,
   TunnelConfigError,
   checkNamedTunnelPrereq,
@@ -28,7 +27,7 @@ import { createScreenHooks, previewScreen } from './capture.js';
 import { DropletOverlay } from './overlay.js';
 import { UpdateController } from './updater.js';
 import { shouldStartHidden } from './launch.js';
-import { resolveLaunchTarget, runReg, WindowsLoginItem, type LoginItemStatus } from './autolaunch.js';
+import { resolveLaunchTarget, runReg, WindowsLoginItem, MacLoginItem, type LoginItemController, type LoginItemStatus } from './autolaunch.js';
 import { createInputHooks } from './input/index.js';
 import type { DisplayGeometry } from './input/types.js';
 import {
@@ -91,8 +90,26 @@ let updateState: UpdateState = { status: 'idle', currentVersion: APP_VERSION };
 let bridge: BridgeServer;
 const screenHooks = createScreenHooks();
 let inputHooks: ReturnType<typeof createInputHooks> | null = null;
-let loginItem: WindowsLoginItem | null = null;
+let loginItem: LoginItemController | null = null;
 let autoLaunchInfo: LoginItemStatus = { enabled: false, detail: '확인 전' };
+
+/** 트레이·UI 에 보여줄 자동 실행 이름 (macOS 는 로그인 항목이 부르는 이름이 다릅니다) */
+function autoLaunchName(): string {
+  return process.platform === 'darwin' ? '로그인 시 자동 실행' : 'Windows 시작 시 자동 실행';
+}
+
+/** macOS 화면 기록 권한 상태를 화면 안내에 곁들입니다. */
+function macScreenCaptureNote(): string {
+  const base = 'macOS는 시스템 설정 → 개인정보 보호 및 보안 → 화면 기록에서 PickleLink를 허용한 뒤 앱을 다시 켜야 합니다.';
+  try {
+    const status = systemPreferences.getMediaAccessStatus('screen');
+    if (status === 'granted') return 'macOS 화면 기록 권한이 허용되어 있습니다.';
+    if (status === 'denied' || status === 'restricted') return `${base} (현재 권한이 거부되어 있습니다)`;
+  } catch {
+    /* 권한 상태를 읽지 못하면 기본 안내만 보여줍니다 */
+  }
+  return base;
+}
 
 function broadcast(channel: string, payload: unknown): void {
   if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(channel, payload);
@@ -182,7 +199,7 @@ function buildState(): AppState {
     screenCapture: {
       enabled: config.screenCaptureEnabled === true,
       available: bridge?.screenAvailable ?? true,
-      note: process.platform === 'darwin' ? 'macOS는 시스템 설정에서 화면 기록 권한이 필요합니다.' : undefined,
+      note: process.platform === 'darwin' ? macScreenCaptureNote() : undefined,
     },
     screenControl: {
       enabled: config.screenControlEnabled === true,
@@ -259,16 +276,16 @@ async function refreshAutoLaunch(): Promise<LoginItemStatus> {
  * - 레지스트리에 직접 쓴 뒤 다시 읽어 실제 반영 여부를 확인하고, 실패하면 사유를 돌려줍니다.
  */
 async function applyAutoLaunch(enabled: boolean): Promise<ToggleResult> {
+  const name = autoLaunchName();
   try {
     if (loginItem) {
       const status = enabled ? await loginItem.enable() : await loginItem.disable();
       autoLaunchInfo = status;
-      // Electron 쪽 등록도 같은 실행 파일로 맞춰 둡니다(다른 도구가 읽는 값).
+      // Windows 는 Electron 쪽 등록도 같은 실행 파일로 맞춰 둡니다(다른 도구가 읽는 값).
+      // macOS 는 LaunchAgent plist 가 유일한 등록처라 setLoginItemSettings 를 중복해 부르지 않습니다.
       try {
-        if (process.platform === 'win32') {
+        if (process.platform === 'win32' && loginItem instanceof WindowsLoginItem) {
           app.setLoginItemSettings({ openAtLogin: enabled, path: loginItem.executable, args: ['--hidden'] });
-        } else {
-          app.setLoginItemSettings({ openAtLogin: enabled, openAsHidden: enabled });
         }
       } catch (error) {
         console.error('setLoginItemSettings failed', error);
@@ -282,8 +299,8 @@ async function applyAutoLaunch(enabled: boolean): Promise<ToggleResult> {
         enabled: status.enabled,
         message: ok
           ? enabled
-            ? 'Windows 시작 시 자동 실행을 켰습니다. 다음 로그인부터 트레이에서 조용히 시작합니다.'
-            : 'Windows 시작 시 자동 실행을 껐습니다.'
+            ? `${name}을 켰습니다. 다음 로그인부터 트레이에서 조용히 시작합니다.`
+            : `${name}을 껐습니다.`
           : enabled
             ? '자동 실행을 켜지 못했습니다.'
             : '자동 실행을 끄지 못했습니다.',
@@ -444,7 +461,7 @@ async function startNamedTunnel(): Promise<{ ok: boolean; message: string }> {
 async function startTailscaleTunnel(): Promise<{ ok: boolean; message: string }> {
   const found = findTailscale();
   if (!found.found || !found.path) {
-    const message = `Tailscale이 설치되어 있지 않습니다. ${TAILSCALE_INSTALL_HINT} 로 설치한 뒤 다시 시도해 주세요.`;
+    const message = `Tailscale이 설치되어 있지 않습니다. ${tailscaleInstallHint()} 로 설치한 뒤 다시 시도해 주세요.`;
     tailscaleState = { installed: false, loggedIn: false, checkedAt: Date.now(), error: message };
     setTunnelState({ status: 'error', url: '', error: message, tailscale: tailscaleState });
     return { ok: false, message: 'Tailscale이 필요합니다.' };
@@ -628,7 +645,7 @@ async function runTailscaleCheck(): Promise<TailscaleState> {
       checkedAt: Date.now(),
       checking: false,
       detail: tailscaleState.busy ? tailscaleState.detail : undefined,
-      error: `Tailscale이 설치되어 있지 않습니다. ${TAILSCALE_INSTALL_HINT}`,
+      error: `Tailscale이 설치되어 있지 않습니다. ${tailscaleInstallHint()}`,
     };
     pushTailscaleState(true);
     return tailscaleState;
@@ -773,7 +790,7 @@ async function installTailscale(): Promise<TailscaleSetupResult> {
       ok: false,
       manual: true,
       downloadUrl,
-      message: `원클릭 설치는 Windows에서만 지원합니다. ${downloadUrl} 에서 설치해 주세요.`,
+      message: tailscaleManualInstallHint(platform),
     };
   }
   if (findTailscale().found) {
@@ -1300,7 +1317,7 @@ function rebuildTrayMenu(): void {
         click: () => setScreenControl(config.screenControlEnabled !== true),
       },
       {
-        label: autoLaunchInfo.enabled ? 'Windows 시작 시 자동 실행 끄기' : 'Windows 시작 시 자동 실행 켜기',
+        label: autoLaunchInfo.enabled ? `${autoLaunchName()} 끄기` : `${autoLaunchName()} 켜기`,
         click: () => void applyAutoLaunch(!autoLaunchInfo.enabled),
       },
       {
@@ -1480,10 +1497,13 @@ function ensureWindow(): void {
 }
 
 async function bootstrap(): Promise<void> {
+  const launchTarget = resolveLaunchTarget({ platform: process.platform, execPath: process.execPath });
   loginItem =
     process.platform === 'win32'
-      ? new WindowsLoginItem(resolveLaunchTarget({ platform: process.platform, execPath: process.execPath }), runReg)
-      : null;
+      ? new WindowsLoginItem(launchTarget, runReg)
+      : process.platform === 'darwin'
+        ? new MacLoginItem(launchTarget, { home: app.getPath('home') })
+        : null;
 
   inputHooks = createInputHooks({
     displays: async () => displayGeometries(),

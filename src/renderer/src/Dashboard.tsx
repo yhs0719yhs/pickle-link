@@ -901,9 +901,17 @@ export function Dashboard({ state, onToast }: { state: AppState; onToast: (messa
                   <Toggle
                     checked={state.autoLaunch}
                     onChange={(next) =>
-                      void run('launch', () => api.setAutoLaunch(next), next ? 'Windows 시작 시 자동 실행을 켰습니다.' : '자동 실행을 껐습니다.')
+                      void run(
+                        'launch',
+                        () => api.setAutoLaunch(next),
+                        next
+                          ? state.platform === 'darwin'
+                            ? '로그인 시 자동 실행을 켰습니다.'
+                            : 'Windows 시작 시 자동 실행을 켰습니다.'
+                          : '자동 실행을 껐습니다.',
+                      )
                     }
-                    label="Windows 시작 시 자동 실행"
+                    label={state.platform === 'darwin' ? '로그인 시 자동 실행' : 'Windows 시작 시 자동 실행'}
                     description="로그인하면 트레이에서 조용히 시작하고 창은 열지 않습니다."
                   />
                   {state.autoLaunchError ? (

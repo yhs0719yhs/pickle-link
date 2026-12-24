@@ -59,7 +59,11 @@ export function createScreenHooks(): ScreenHooks {
       if (!source) throw new Error('화면 소스를 찾지 못했습니다.');
       const png = source.thumbnail.toPNG();
       if (png.byteLength === 0) {
-        throw new Error('화면이 비어 있습니다. PC가 잠금·절전 상태이거나 캡처 권한이 없을 수 있습니다.');
+        throw new Error(
+          process.platform === 'darwin'
+            ? '화면이 비어 있습니다. 시스템 설정 → 개인정보 보호 및 보안 → 화면 기록에서 PickleLink를 허용한 뒤 앱을 다시 켜 주세요.'
+            : '화면이 비어 있습니다. PC가 잠금·절전 상태이거나 캡처 권한이 없을 수 있습니다.',
+        );
       }
       const size = source.thumbnail.getSize();
       return { png, width: size.width, height: size.height, id: source.id, name: source.name || '화면' };

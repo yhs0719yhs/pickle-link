@@ -1,12 +1,12 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import type { CommandResult } from './tailscale.js';
 import type { TailscaleState } from '../shared/types.js';
+import { tailscaleInstallCommand as tailscaleInstallCommandFor } from '../shared/tailscale.js';
 import {
   TAILSCALE_LOGIN_ARGS,
   extractTailscaleAuthUrl,
   parseWingetProgress,
-  tailscaleDownloadUrl,
-  tailscaleInstallCommand,
+  tailscaleManualInstallHint,
 } from '../shared/tailscale.js';
 
 /**
@@ -45,16 +45,16 @@ export class TailscaleSetupRunner {
     return this.child !== null;
   }
 
-  /** Windows: winget 으로 Tailscale 설치. 다른 OS 는 설치 페이지 안내만 돌려줍니다. */
+  /** Windows: winget 으로 Tailscale 설치. macOS/Linux 는 공식 설치 페이지 안내만 돌려줍니다. */
   install(options: TailscaleSetupRunOptions = {}): Promise<CommandResult> {
     const platform = options.platform ?? process.platform;
-    const command = tailscaleInstallCommand(platform);
+    const command = tailscaleInstallCommandFor(platform);
     if (!command) {
       return Promise.resolve({
         code: null,
         stdout: '',
         stderr: '',
-        error: `이 운영체제에서는 원클릭 설치를 지원하지 않습니다. ${tailscaleDownloadUrl(platform)} 에서 설치해 주세요.`,
+        error: `이 운영체제에서는 원클릭 설치를 지원하지 않습니다. ${tailscaleManualInstallHint(platform)}`,
       });
     }
     return this.run(command.file, command.args, options);

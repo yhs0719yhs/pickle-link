@@ -46,6 +46,19 @@ export function tailscaleDownloadUrl(platform: NodeJS.Platform | string): string
   return 'https://tailscale.com/download';
 }
 
+/** 설치 안내 한 줄 — OS 별 다운로드 페이지를 가리킵니다. */
+export function tailscaleInstallHint(platform: NodeJS.Platform | string = process.platform): string {
+  return `"Tailscale 설치" 버튼 (또는 ${tailscaleDownloadUrl(platform)})`;
+}
+
+/** 원클릭 설치(winget)를 지원하지 않는 OS 에서 보여줄 설치 방법 한 줄. */
+export function tailscaleManualInstallHint(platform: NodeJS.Platform | string = process.platform): string {
+  if (platform === 'darwin') {
+    return 'macOS 에서는 Tailscale 공식 앱을 설치해 주세요. https://tailscale.com/download/mac 에서 .pkg/.zip 을 받거나 `brew install --cask tailscale` 을 실행하면 됩니다.';
+  }
+  return `원클릭 설치는 Windows에서만 지원합니다. ${tailscaleDownloadUrl(platform)} 에서 설치해 주세요.`;
+}
+
 /**
  * CLI 출력에서 로그인·Funnel 활성화 주소를 뽑습니다.
  *

@@ -32,7 +32,10 @@ export interface FoundTailscale {
   source?: 'env' | 'path' | 'common';
 }
 
-function tailscaleCandidates(options: FindTailscaleOptions): Array<{ file: string; source: 'env' | 'path' | 'common' }> {
+/** macOS GUI(Finder)에서 켠 앱은 PATH 가 `/usr/bin:/bin:/usr/sbin:/sbin` 뿐이라 공통 설치 경로를 반드시훑습니다. */
+export const MAC_TAILSCALE_APP_BINARY = '/Applications/Tailscale.app/Contents/MacOS/Tailscale';
+
+export function tailscaleCandidates(options: FindTailscaleOptions): Array<{ file: string; source: 'env' | 'path' | 'common' }> {
   const platform = options.platform ?? process.platform;
   const env = options.env ?? process.env;
   const bin = platform === 'win32' ? 'tailscale.exe' : 'tailscale';
@@ -53,9 +56,16 @@ function tailscaleCandidates(options: FindTailscaleOptions): Array<{ file: strin
     const localAppData = env.LOCALAPPDATA;
     if (localAppData) list.push({ file: path.join(localAppData, 'Tailscale', 'tailscale.exe'), source: 'common' });
   } else if (platform === 'darwin') {
-    list.push({ file: '/Applications/Tailscale.app/Contents/MacOS/Tailscale', source: 'common' });
-    list.push({ file: '/usr/local/bin/tailscale', source: 'common' });
-    if (env.HOME) list.push({ file: path.join(env.HOME, 'bin', 'tailscale'), source: 'common' });
+    // 공식 macOS 앱(직접 내려받은 버전·Mac App Store 버전 모두)은 앱 번들 안에 CLI 가 들어 있습니다.
+    list.push({ file: MAC_TAILSCALE_APP_BINARY, source: 'common' });
+    // Homebrew(Apple Silicon → /opt/homebrew, Intel → /usr/local)와 공식 설치 스크립트
+    for (const dir of ['/opt/homebrew/bin', '/usr/local/bin', '/usr/bin']) {
+      list.push({ file: path.join(dir, 'tailscale'), source: 'common' });
+    }
+    if (env.HOME) {
+      list.push({ file: path.join(env.HOME, 'bin', 'tailscale'), source: 'common' });
+      list.push({ file: path.join(env.HOME, '.local', 'bin', 'tailscale'), source: 'common' });
+    }
   } else {
     for (const dir of ['/usr/local/bin', '/usr/bin', '/bin', '/snap/bin', '/usr/sbin']) {
       list.push({ file: path.join(dir, 'tailscale'), source: 'common' });
@@ -126,7 +136,11 @@ export function runTailscaleCommand(file: string, args: string[], timeoutMs = 15
 }
 
 /** tailscale 상태를 읽어 UI 가 그대로 쓸 수 있는 형태로 돌려줍니다. */
-export async function readTailscaleStatus(binPath: string, timeoutMs = 15_000): Promise<TailscaleState> {
+export async function readTailscaleStatus(
+  binPath: string,
+  timeoutMs = 15_000,
+  platform: NodeJS.Platform = process.platform,
+): Promise<TailscaleState> {
   const result = await runTailscaleCommand(binPath, TAILSCALE_STATUS_ARGS, timeoutMs);
   const info = parseTailscaleStatus(result.stdout || '');
   const state: TailscaleState = {
@@ -149,7 +163,7 @@ export async function readTailscaleStatus(binPath: string, timeoutMs = 15_000): 
     return {
       ...state,
       loggedIn: false,
-      error: detail ? friendlyTailscaleError(detail) : 'Tailscale 상태를 확인하지 못했습니다.',
+      error: detail ? friendlyTailscaleError(detail, platform) : 'Tailscale 상태를 확인하지 못했습니다.',
     };
   }
   if (info.error) return { ...state, loggedIn: false, error: info.error };
@@ -157,20 +171,29 @@ export async function readTailscaleStatus(binPath: string, timeoutMs = 15_000): 
 }
 
 /** Tailscale 이 뱉는 영문 오류를 사용자가 바로 할 수 있는 안내로 바꿉니다. */
-export function friendlyTailscaleError(text: string): string {
+export function friendlyTailscaleError(text: string, platform: NodeJS.Platform = process.platform): string {
   const raw = String(text ?? '').trim();
   const tail = raw ? ` (${raw.slice(0, 200)})` : '';
+  const mac = platform === 'darwin';
+  const installHint = mac ? `https://tailscale.com/download/mac` : TAILSCALE_INSTALL_HINT;
   if (/not logged in|needslogin|logged out|login required|no current user/i.test(raw)) {
     return `Tailscale 에 로그인되어 있지 않습니다. 앱의 ${TAILSCALE_LOGIN_HINT} 를 눌러 브라우저 로그인을 마쳐 주세요.${tail}`;
   }
   if (/funnel is not enabled|https is not enabled|not enabled on this tailnet|funnel not available|enable https/i.test(raw)) {
     return `이 tailnet 에서 Funnel/HTTPS 가 꺼져 있습니다. 안내된 활성화 링크를 열어 HTTPS Certificates 와 funnel 노드를 켜 주세요.${tail}`;
   }
+  if (mac && /app store|sandbox|network extension|use the (tailscale )?(menu bar|gui)|gui.*(is running|not running)/i.test(raw)) {
+    return `macOS Tailscale 앱(메뉴 막대)에서 로그인·연결 상태를 확인한 뒤 상태 새로고침을 눌러 주세요. CLI 가 계속 실패하면 https://tailscale.com/download/mac 에서 받은 앱을 설치해 주세요.${tail}`;
+  }
   if (/failed to connect to local tailscaled|tailscaled.*not running|service.*not running|is the tailscale service running/i.test(raw)) {
-    return `Tailscale 서비스가 실행 중이 아닙니다. Tailscale 앱을 실행한 뒤 다시 확인해 주세요. 설치되어 있지 않다면 ${TAILSCALE_INSTALL_HINT}.${tail}`;
+    return mac
+      ? `Tailscale 앱이 실행 중인지 확인해 주세요. 메뉴 막대의 Tailscale 앱을 연 뒤 다시 확인하고, 설치되어 있지 않다면 ${installHint} 에서 설치해 주세요.${tail}`
+      : `Tailscale 서비스가 실행 중이 아닙니다. Tailscale 앱을 실행한 뒤 다시 확인해 주세요. 설치되어 있지 않다면 ${installHint}.${tail}`;
   }
   if (/permission denied|access is denied|sudo|administrator/i.test(raw)) {
-    return `권한이 부족합니다. Tailscale 앱이 실행 중인지 확인하고, 필요하면 관리자 권한으로 시도해 주세요.${tail}`;
+    return mac
+      ? `권한이 부족합니다. Tailscale 앱(메뉴 막대)이 실행 중인지 확인하고, 시스템 설정의 개인정보 보호 및 보안에서 Tailscale 권한을 확인해 주세요.${tail}`
+      : `권한이 부족합니다. Tailscale 앱이 실행 중인지 확인하고, 필요하면 관리자 권한으로 시도해 주세요.${tail}`;
   }
   return raw ? `Tailscale 명령이 실패했습니다: ${raw.slice(0, 240)}` : 'Tailscale 명령이 실패했습니다.';
 }

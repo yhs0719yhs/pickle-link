@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import fs from 'node:fs';
 import path from 'node:path';
 
 /**
@@ -70,8 +71,12 @@ export function parseRunValue(raw: string | null | undefined): LaunchTarget | nu
 }
 
 export function samePath(a: string, b: string, platform: NodeJS.Platform = process.platform): boolean {
-  const norm = (value: string) =>
-    platform === 'win32' ? path.win32.normalize(value).toLowerCase() : path.posix.normalize(value);
+  const norm = (value: string) => {
+    if (platform === 'win32') return path.win32.normalize(value).toLowerCase();
+    const posix = path.posix.normalize(value);
+    // macOS 기본 파일시스템(APFS)은 대소문자를 구분하지 않습니다.
+    return platform === 'darwin' ? posix.toLowerCase() : posix;
+  };
   return norm(a) === norm(b);
 }
 
@@ -110,11 +115,19 @@ export interface LoginItemStatus {
   error?: string;
 }
 
+/** Windows 레지스트리·macOS LaunchAgent 가 공통으로 구현하는 로그인 항목 제어기. */
+export interface LoginItemController {
+  readonly executable: string;
+  status(): Promise<LoginItemStatus>;
+  enable(): Promise<LoginItemStatus>;
+  disable(): Promise<LoginItemStatus>;
+}
+
 /**
  * Windows `HKCU\...\Run` 값을 직접 관리합니다. Electron API 없이도 동작하고,
  * 등록 결과를 레지스트리에서 다시 읽어 확인할 수 있습니다.
  */
-export class WindowsLoginItem {
+export class WindowsLoginItem implements LoginItemController {
   private readonly target: LaunchTarget;
   private readonly reg: RegistryRunner;
 
@@ -176,6 +189,168 @@ export class WindowsLoginItem {
         detail: `${remaining.path} (등록 해제 실패)`,
         error: result.stderr.trim() || `reg exited ${result.code}`,
       };
+    }
+    return { enabled: false, detail: '등록 해제됨' };
+  }
+}
+
+/**
+ * macOS 로그인 항목은 `~/Library/LaunchAgents/<label>.plist` 로 관리합니다 (v0.2.7).
+ *
+ * macOS 13(Sonoma) 이상에서 `app.setLoginItemSettings({ openAtLogin, openAsHidden })` 의
+ * `openAsHidden` 은 무시되고 인자(`--hidden`)도 넘길 수 없어, 트레이로 조용히 시작하는
+ * 동작을 만들 수 없습니다. LaunchAgent plist 는 인자를 그대로 지정할 수 있고 파일만 읽으면
+ * 실제 등록 상태를 확인할 수 있어 Windows 쪽 레지스트리 방식과 같은 규칙으로 동작합니다.
+ * 다음 로그인 때 launchd 가 `RunAtLoad` 를 읽어 앱을 `--hidden` 으로 실행합니다.
+ */
+export const MAC_LAUNCH_AGENT_LABEL = 'app.picklelink.desktop';
+
+export function macLaunchAgentPath(home: string, label: string = MAC_LAUNCH_AGENT_LABEL): string {
+  return path.posix.join(home, 'Library', 'LaunchAgents', `${label}.plist`);
+}
+
+function xmlEscape(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+function xmlUnescape(value: string): string {
+  return value
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, '&');
+}
+
+/** LaunchAgent plist 본문 (ProgramArguments 에 실행 파일과 `--hidden` 인자를 넣습니다). */
+export function macLaunchAgentPlist(target: LaunchTarget, label: string = MAC_LAUNCH_AGENT_LABEL): string {
+  const args = [target.path, ...target.args].map((arg) => `    <string>${xmlEscape(arg)}</string>`).join('\n');
+  return [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
+    '<plist version="1.0">',
+    '<dict>',
+    '  <key>Label</key>',
+    `  <string>${xmlEscape(label)}</string>`,
+    '  <key>ProgramArguments</key>',
+    '  <array>',
+    args,
+    '  </array>',
+    '  <key>RunAtLoad</key>',
+    '  <true/>',
+    '  <key>ProcessType</key>',
+    '  <string>Interactive</string>',
+    '  <key>LimitLoadToSessionType</key>',
+    '  <string>Aqua</string>',
+    '</dict>',
+    '</plist>',
+    '',
+  ].join('\n');
+}
+
+/** plist 에서 ProgramArguments 를 읽어냅니다. 망가진 파일이면 null. */
+export function parseMacLaunchAgentPlist(xml: string | null | undefined): LaunchTarget | null {
+  if (!xml) return null;
+  const arrayMatch = /<key>\s*ProgramArguments\s*<\/key>\s*<array>([\s\S]*?)<\/array>/.exec(xml);
+  if (!arrayMatch) return null;
+  const args: string[] = [];
+  const itemPattern = /<string>([\s\S]*?)<\/string>/g;
+  let match: RegExpExecArray | null;
+  while ((match = itemPattern.exec(arrayMatch[1] ?? '')) !== null) {
+    args.push(xmlUnescape(match[1] ?? ''));
+  }
+  if (args.length === 0) return null;
+  return { path: args[0] as string, args: args.slice(1) };
+}
+
+export interface MacFsApi {
+  existsSync(file: string): boolean;
+  readFileSync(file: string, encoding: 'utf8'): string;
+  mkdirSync(dir: string, options?: { recursive?: boolean }): unknown;
+  writeFileSync(file: string, data: string, options?: { mode?: number }): void;
+  unlinkSync(file: string): void;
+}
+
+export class MacLoginItem implements LoginItemController {
+  private readonly target: LaunchTarget;
+  private readonly plistPath: string;
+  private readonly api: MacFsApi;
+  private readonly label: string;
+
+  constructor(
+    target: LaunchTarget,
+    options: { home?: string; api?: MacFsApi; label?: string } = {},
+  ) {
+    this.target = target;
+    this.label = options.label ?? MAC_LAUNCH_AGENT_LABEL;
+    this.api = options.api ?? (fs as unknown as MacFsApi);
+    this.plistPath = macLaunchAgentPath(options.home ?? process.env.HOME ?? '', this.label);
+  }
+
+  get executable(): string {
+    return this.target.path;
+  }
+
+  get file(): string {
+    return this.plistPath;
+  }
+
+  read(): LaunchTarget | null {
+    try {
+      if (!this.api.existsSync(this.plistPath)) return null;
+      return parseMacLaunchAgentPlist(this.api.readFileSync(this.plistPath, 'utf8'));
+    } catch {
+      return null;
+    }
+  }
+
+  async status(): Promise<LoginItemStatus> {
+    const current = this.read();
+    if (!current) return { enabled: false, detail: '등록되지 않음' };
+    const matches = samePath(current.path, this.target.path, 'darwin');
+    const hidden = current.args.some((arg) => arg.toLowerCase() === '--hidden');
+    return {
+      enabled: matches && hidden,
+      detail: `${current.path}${hidden ? ' (창 숨김)' : ''}`,
+      stale: !matches,
+    };
+  }
+
+  async enable(): Promise<LoginItemStatus> {
+    try {
+      this.api.mkdirSync(path.posix.dirname(this.plistPath), { recursive: true });
+      this.api.writeFileSync(this.plistPath, macLaunchAgentPlist(this.target, this.label), { mode: 0o644 });
+    } catch (error) {
+      return {
+        enabled: false,
+        detail: 'LaunchAgent 등록에 실패했습니다',
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
+    return this.status();
+  }
+
+  async disable(): Promise<LoginItemStatus> {
+    try {
+      if (this.api.existsSync(this.plistPath)) this.api.unlinkSync(this.plistPath);
+    } catch (error) {
+      const remaining = this.read();
+      if (remaining) {
+        return {
+          enabled: true,
+          detail: `${remaining.path} (등록 해제 실패)`,
+          error: error instanceof Error ? error.message : String(error),
+        };
+      }
+    }
+    const remaining = this.read();
+    if (remaining) {
+      return { enabled: true, detail: `${remaining.path} (등록 해제 실패)` };
     }
     return { enabled: false, detail: '등록 해제됨' };
   }
