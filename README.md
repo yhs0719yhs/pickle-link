@@ -8,6 +8,8 @@ PickleLink는 내 컴퓨터에서만 열리는 작은 로컬 API를 만들고, C
 
 🎬 **[43초 데모 영상 — 설치부터 터널 연결까지](https://github.com/yhs0719yhs/pickle-link/releases/download/v0.2.1/picklelink-demo-v0.2.1.mp4)** (한국어 나레이션·자막)
 
+🧩 **[PickleLink 미니앱 — 미니앱 스토어에서 받기](https://pickle.com/s/cKnWDYZgMvOEqIdhAs4waQ)** — 피클 앱 안에서 PC 연결 상태·응답 속도·허용 폴더를 바로 보고, 기기 추가를 요청할 수 있습니다.
+
 ---
 
 ## v0.2.7 에서 달라진 것
