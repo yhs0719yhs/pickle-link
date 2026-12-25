@@ -116,7 +116,7 @@ jobs:
         run: npm run build
 
       - name: electron-builder (dmg + zip · arm64/x64 · 미서명)
-        run: npx electron-builder --mac dmg zip --publish never
+        run: npx electron-builder --mac dmg zip --publish never --arm64 --x64
         env:
           # Developer ID 인증서 자동 탐색을 끄고, identity: null(미서명) + afterPack 의 ad-hoc 서명으로만 빌드합니다.
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
